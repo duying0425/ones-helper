@@ -522,6 +522,53 @@ async function runTests() {
   assertEqual(defHoursDec["td1"].filed, 16.0, "已填工时字段应正确保留");
   assertEqual(defHoursDec["td2"].hours, 4.5, "第二个任务小数工时应为 4.5");
 
+  // 4b. 默认加班工时分配（calcDefaultOvertimeHours：考勤优先 + 4h补充）
+  // 4b-1. 纯考勤加班场景
+  const tOt1 = { uuid: "to1", summary: "OT Task 1", _remaining: 10 };
+  const normDef1 = { to1: { hours: 4, taskRem: 6, filed: 0 } };
+  const attData1 = { ok: true, totalOt: 4, overtimeMap: { "2025-03-03": 4 } };
+  const defOt1 = engineSandbox.calcDefaultOvertimeHours([tOt1], normDef1, attData1, ["2025-03-03"], 0);
+  assertEqual(defOt1["to1"].hours, 4, "任务动态剩余6h，考勤4h，应分配4h考勤加班");
+  assertEqual(defOt1["to1"].attHours, 4, "考勤加班部分应为 4h");
+  assertEqual(defOt1["to1"].fallbackHours, 0, "4h兜底上限为0时不追加补充加班");
+
+  // 4b-2. 考勤加班 + 4h补充两阶段叠加场景
+  // 5个工作日，每天上限 4h，总 4h 容量 20h - 5h(考勤) = 15h 补充容量
+  const tOt2 = { uuid: "to2", summary: "OT Task 2", _remaining: 20 };
+  const normDef2 = { to2: { hours: 8, taskRem: 12, filed: 0 } }; // 动态剩余 12h
+  const attData2 = { ok: true, totalOt: 5, overtimeMap: { "2025-03-03": 5 } };
+  const wdays5Test = ["2025-03-03", "2025-03-04", "2025-03-05", "2025-03-06", "2025-03-07"];
+  const defOt2 = engineSandbox.calcDefaultOvertimeHours([tOt2], normDef2, attData2, wdays5Test, 4);
+  assertEqual(defOt2["to2"].hours, 12, "任务动态剩余12h，考勤5h+补充7h，总加班工时应为 12h");
+  assertEqual(defOt2["to2"].attHours, 5, "考勤部分应为 5h");
+  assertEqual(defOt2["to2"].fallbackHours, 7, "超出考勤的补充加班应为 7h");
+
+  // 4b-3. 多任务贪心分配场景
+  const tMulti1 = { uuid: "tm1", summary: "Multi 1", _remaining: 5 };  // 动态剩余 3h
+  const tMulti2 = { uuid: "tm2", summary: "Multi 2", _remaining: 10 }; // 动态剩余 8h
+  const normMulti = {
+    tm1: { hours: 2, taskRem: 3, filed: 0 },
+    tm2: { hours: 2, taskRem: 8, filed: 0 }
+  };
+  const attMulti = { ok: true, totalOt: 5, overtimeMap: { "2025-03-03": 5 } };
+  const defOtMulti = engineSandbox.calcDefaultOvertimeHours([tMulti1, tMulti2], normMulti, attMulti, wdays5Test, 4);
+  assertEqual(defOtMulti["tm1"].hours, 3, "Task 1 动态剩余 3h 应被 5h 考勤加班填满");
+  assertEqual(defOtMulti["tm1"].attHours, 3, "Task 1 考勤部分应为 3h");
+  assertEqual(defOtMulti["tm2"].attHours, 2, "Task 2 考勤部分应为剩余的 2h");
+  assertEqual(defOtMulti["tm2"].fallbackHours, 6, "Task 2 剩余 6h 应从 4h 补充容量中填满");
+  assertEqual(defOtMulti["tm2"].hours, 8, "Task 2 总加班工时应为 8h");
+
+  // 4b-4. 无考勤数据场景（全由 4h 兜底）
+  const defOtNoAtt = engineSandbox.calcDefaultOvertimeHours([tOt1], normDef1, null, wdays5Test, 4);
+  assertEqual(defOtNoAtt["to1"].hours, 6, "无考勤时动态剩余 6h 应直接由 4h 补充容量填满");
+  assertEqual(defOtNoAtt["to1"].attHours, 0, "无考勤时 attHours 为 0");
+  assertEqual(defOtNoAtt["to1"].fallbackHours, 6, "无考勤时 fallbackHours 为 6");
+
+  // 4b-5. 任务剩余工时为 0 场景
+  const normDefZero = { to1: { hours: 10, taskRem: 0, filed: 0 } };
+  const defOtZero = engineSandbox.calcDefaultOvertimeHours([tOt1], normDefZero, attData1, wdays5Test, 4);
+  assertEqual(defOtZero["to1"].hours, 0, "任务无剩余工时时加班工时应为 0");
+
   // 5. 阶段2 候选筛选（filterStage2CandidatesAsync）
   const curMonth = new Date().getMonth() + 1;
   const curYear = new Date().getFullYear();

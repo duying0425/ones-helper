@@ -56,12 +56,28 @@
     .summary .stat .value.ok { color: var(--color-success); }
 
     /* 任务表格 */
-    .task-table th, .task-table td { padding: 8px; font-size: 13px; }
+    .task-table th, .task-table td { padding: 8px 10px; font-size: 13px; }
     .task-table .col-proj { width: 140px; }
-    .task-table .col-status { width: 100px; }
+    .task-table .col-status { width: 95px; }
     .task-table .col-remain { width: 90px; text-align: right; }
     .task-table .col-filed { width: 90px; text-align: right; }
-    .task-table .col-hours { width: 110px; text-align: right; }
+    .task-table .col-dyn-rem { width: 115px; text-align: right; }
+    .task-table .col-hours { width: 130px; text-align: right; }
+    .task-table .col-subtext {
+      font-size: 11px; font-weight: normal; color: var(--color-text-secondary); margin-top: 2px;
+    }
+    .section-desc {
+      font-size: 12px; color: var(--color-text-secondary); margin: -2px 0 12px; line-height: 1.5;
+      background: #F7F8FA; border-left: 3px solid var(--color-primary); padding: 7px 12px; border-radius: 0 4px 4px 0;
+    }
+    .section-desc.ot {
+      border-left-color: var(--color-warning);
+    }
+    .section-desc.warn {
+      border-left-color: var(--color-warning);
+      background: #FFFBE6;
+      color: #7A4E00;
+    }
 
     /* 日历预览 */
     .calendar-card { padding: 16px; }

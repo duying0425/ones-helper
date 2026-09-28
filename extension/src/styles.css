@@ -216,6 +216,7 @@ button:disabled {
 }
 .status-badge.to_do        { background: #E8F3FF; color: var(--color-primary); }
 .status-badge.in_progress  { background: #FFF7E8; color: var(--color-warning); }
+.status-badge.review       { background: #E6F7FF; color: #096DD9; border: 1px solid #91D5FF; }
 .status-badge.done         { background: #E8FFEA; color: var(--color-success); }
 
 /* === 弹窗 === */

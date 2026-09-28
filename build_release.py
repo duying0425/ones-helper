@@ -530,9 +530,9 @@ def generate_version_json(version):
         "download_url": "https://edge.tmhcorps.cn/ones-helper-extension.zip",
         "crx_url": "https://edge.tmhcorps.cn/ones-helper.crx",
         "changelog": [
-            "1. 修复第 4 步工时提交按钮状态卡死在'提交中'的问题",
-            "2. 优化工时提交日志呈现与状态流转步骤的平滑交互",
-            "3. 支持月份切换自动重载并重置步骤状态"
+            "1. 加班工时全面对齐命令行：北森考勤打卡优先分配，剩余工时自动按每日最多+4h兜底补满",
+            "2. 步骤2工时规划表格重构，增加清晰字段说明与扣除普通后待排工时实时联动",
+            "3. 步骤1任务列表前置启动未开始任务（对齐命令行启动逻辑），优化步骤5流转结果反馈"
         ]
     }
     out_path = DIST_DIR / "version.json"

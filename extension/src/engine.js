@@ -130,8 +130,10 @@ export async function checkAuth() {
       if (userId !== cfg.user_id) updates.user_id = userId;
       if (Object.keys(updates).length > 0) await saveConfig(updates);
 
-      if (!userName) userName = await fetchAndCacheUserName({ ...cfg, auth_token: authToken, user_id: userId });
-      return { ok: true, userId, userName, authToken, sessionId };
+      if (!userName) {
+        fetchAndCacheUserName({ ...cfg, auth_token: authToken, user_id: userId }).catch(() => {});
+      }
+      return { ok: true, userId, userName: userName || userId, authToken, sessionId };
     }
   }
 
@@ -269,21 +271,10 @@ export async function checkItalentStatus(debug = false) {
   };
 }
 
-// 步骤2：获取考勤系统加班数据
+// 步骤2：获取考勤系统加班数据（直连 TableList 接口，不再额外重复预先探测）
 export async function fetchAttendanceData(cfg, year, month, debug = false) {
   const freshCfg = await loadConfig();
   const mergedCfg = { ...cfg, ...freshCfg };
-
-  // 如果仍未抓到 italent_user_id，显式进行一次探测
-  if (!mergedCfg.italent_user_id) {
-    try {
-      const status = await checkItalentStatus(debug);
-      if (status.userId) {
-        mergedCfg.italent_user_id = status.userId;
-        mergedCfg.italent_user_text = status.userText;
-      }
-    } catch (e) {}
-  }
 
   const res = await fetchItalentAttendance(mergedCfg, year, month, debug);
   if (!res || !res.data) {
@@ -336,6 +327,57 @@ export function calcDefaultHours(tasks, taskFilled, capacity, totalFilled) {
     }
     result[t.uuid] = { name: t._display || t.summary, uuid: t.uuid, hours: defaultH, filed, taskRem };
   }
+  return result;
+}
+
+// 步骤5b：根据任务剩余预计工时 + 考勤加班 + 4h兜底容量，计算每个任务的默认加班工时
+// 完全对齐 Python CLI 逻辑：优先考勤打卡加班分配，若任务仍有剩余工时，继续按每日4h上限补充分配
+export function calcDefaultOvertimeHours(tasks, normalDefaults = {}, attendance = null, wdays = [], overtimeDailyMax = 4) {
+  const result = {};
+  const hasAttendance = attendance && attendance.ok && attendance.overtimeMap;
+  let remainAttOt = hasAttendance ? (attendance.totalOt || 0) : 0;
+
+  // 阶段 1：优先从北森考勤打卡加班中分配（考勤优先）
+  let totalAttOtAllocated = 0;
+  const taskDynamicRem = {};
+  for (const t of tasks) {
+    const norm = (normalDefaults && normalDefaults[t.uuid]) ? (normalDefaults[t.uuid].hours || 0) : 0;
+    const rem = Math.max(0, (t._remaining || 0) - norm);
+    taskDynamicRem[t.uuid] = rem;
+
+    let attH = 0;
+    if (rem > 0 && remainAttOt > 0) {
+      attH = Math.round(Math.min(rem, remainAttOt) * 10) / 10;
+      remainAttOt = Math.max(0, Math.round((remainAttOt - attH) * 10) / 10);
+      taskDynamicRem[t.uuid] = Math.max(0, Math.round((rem - attH) * 10) / 10);
+      totalAttOtAllocated = Math.round((totalAttOtAllocated + attH) * 10) / 10;
+    }
+    result[t.uuid] = {
+      name: t._display || t.summary,
+      uuid: t.uuid,
+      hours: attH,
+      attHours: attH,
+      fallbackHours: 0,
+      taskRem: taskDynamicRem[t.uuid]
+    };
+  }
+
+  // 阶段 2：如果任务仍有剩余工时，按每天最多 overtimeDailyMax（默认 4h）的补充容量分配
+  const total4hCapacity = (wdays || []).length * overtimeDailyMax;
+  let remain4hCap = Math.max(0, Math.round((total4hCapacity - totalAttOtAllocated) * 10) / 10);
+
+  for (const t of tasks) {
+    const rem = taskDynamicRem[t.uuid] || 0;
+    if (rem > 0 && remain4hCap > 0) {
+      const extraH = Math.round(Math.min(rem, remain4hCap) * 10) / 10;
+      remain4hCap = Math.max(0, Math.round((remain4hCap - extraH) * 10) / 10);
+      taskDynamicRem[t.uuid] = Math.max(0, Math.round((rem - extraH) * 10) / 10);
+      result[t.uuid].hours = Math.round((result[t.uuid].hours + extraH) * 10) / 10;
+      result[t.uuid].fallbackHours = extraH;
+      result[t.uuid].taskRem = taskDynamicRem[t.uuid];
+    }
+  }
+
   return result;
 }
 

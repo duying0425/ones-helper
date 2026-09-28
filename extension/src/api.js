@@ -42,14 +42,14 @@ export async function readOnesCookies() {
     {}
   ];
 
-  for (const q of queries) {
-    try {
-      const list = await chrome.cookies.getAll(q);
+  try {
+    const lists = await Promise.all(queries.map(q => chrome.cookies.getAll(q).catch(() => [])));
+    for (const list of lists) {
       if (Array.isArray(list)) {
         for (const c of list) addCookie(c);
       }
-    } catch (e) {}
-  }
+    }
+  } catch (e) {}
 
   // 过滤 reachauto 相关
   const ones = allCookies.filter(c => c.domain && c.domain.includes("reachauto.com"));
@@ -108,36 +108,54 @@ export async function readItalentCookies() {
   ];
   const allCookies = [];
   const seen = new Set();
-  for (const q of queries) {
-    try {
-      const cookies = await chrome.cookies.getAll(q);
-      for (const c of cookies) {
-        const key = `${c.name}@${c.domain}@${c.path}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          allCookies.push(c);
+  try {
+    const lists = await Promise.all(queries.map(q => chrome.cookies.getAll(q).catch(() => [])));
+    for (const cookies of lists) {
+      if (Array.isArray(cookies)) {
+        for (const c of cookies) {
+          const key = `${c.name}@${c.domain}@${c.path}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            allCookies.push(c);
+          }
         }
       }
-    } catch (e) {}
-  }
+    }
+  } catch (e) {}
+
   const raw = {};
   const parts = [];
+  let detectedUserId = "";
   for (const c of allCookies) {
     raw[c.name] = c.value;
     parts.push(`${c.name}=${c.value}`);
+    // 关键加速：北森 Cookie 中形如 key-613220945 的键名直接包含员工工号，直读无需任何网络探测！
+    if (!detectedUserId) {
+      const m = c.name.match(/^key-(\d{6,12})$/);
+      if (m) detectedUserId = m[1];
+    }
   }
   return {
     cookieStr: parts.join("; "),
     hasCookie: allCookies.length > 0,
     quark_s: raw["quark_s"] || raw["_quark_s"] || "",
     vid: raw["vid"] || raw["_vid"] || "",
+    userId: detectedUserId,
     raw
   };
 }
 
 // 自动探测北森当前登录用户的 ID 和显示名
-// 尝试多个可能的用户信息接口，返回 { userId, userText } 或 null
+// 策略：优先从 Cookie 中解析 key-<StaffId>；如果已存在则0毫秒返回
 export async function detectItalentUser(cookieStr = "", debug = false) {
+  // 1. 优先直接从 Cookie 字符串中解析 key-<StaffId>（极速，0毫秒开销，与命令行一致）
+  if (cookieStr) {
+    const m = cookieStr.match(/(?:^|;\s*)key-(\d{6,12})=/);
+    if (m) {
+      if (debug) console.log(`  [Italent] 直接从 Cookie 解析到工号: ${m[1]}`);
+      return { userId: m[1], userText: m[1] };
+    }
+  }
   // 北森用户信息接口候选（按可能性排序）
   const userApis = [
     "https://cloud.italent.cn/api/v1/User/GetUserInfo",
@@ -666,7 +684,10 @@ export async function executeTransition(cfg, teamUuid, taskUuid, transitionUuid,
   const { code, data } = await request(cfg, "POST", url, body, debug);
   if (code === 200 || code === 204) {
     const errs = (data && typeof data === "object") ? data.errors : null;
-    if (!errs) return { ok: true, reason: "" };
+    if (!errs) {
+      TRANSITIONS_CACHE.delete(taskUuid);
+      return { ok: true, reason: "" };
+    }
     return { ok: false, reason: String((errs[0] || {}).message || errs[0] || "").slice(0, 80) };
   }
   let reason = "";
@@ -754,14 +775,20 @@ export async function fetchItalentAttendance(cfg, year, month, debug = false) {
   let userId = cfg.italent_user_id || "";
   let userText = cfg.italent_user_text || "";
   if (!userId) {
-    try {
-      const detected = await detectItalentUser(cookieStr, debug);
-      if (detected) {
-        userId = detected.userId;
-        userText = detected.userText || userId;
-        await saveConfig({ italent_user_id: userId, italent_user_text: userText });
-      }
-    } catch (e) {}
+    if (italentCookies && italentCookies.userId) {
+      userId = italentCookies.userId;
+      userText = userId;
+      await saveConfig({ italent_user_id: userId, italent_user_text: userText });
+    } else {
+      try {
+        const detected = await detectItalentUser(cookieStr, debug);
+        if (detected) {
+          userId = detected.userId;
+          userText = detected.userText || userId;
+          await saveConfig({ italent_user_id: userId, italent_user_text: userText });
+        }
+      } catch (e) {}
+    }
   }
 
   const headers = {
