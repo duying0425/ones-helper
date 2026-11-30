@@ -119,6 +119,7 @@ function createSandbox() {
     atob: (s) => Buffer.from(s, "base64").toString("binary"),
     btoa: (s) => Buffer.from(s, "binary").toString("base64"),
     setTimeout: setTimeout,
+    clearTimeout: clearTimeout,
     fetch: async () => ({ ok: false, status: 0, text: async () => "" })
   };
   sandbox.window = sandbox;

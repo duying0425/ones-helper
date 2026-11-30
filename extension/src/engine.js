@@ -2,7 +2,7 @@
 // 设计原则：每个函数返回数据，UI 决定如何渲染/确认。不直接弹窗或阻塞。
 
 import { readOnesCookies, jwtExp, jwtUserId, tryRefreshToken,
-         readItalentCookies, detectItalentUser, fetchOnesUserName,
+         readItalentCredentials, fetchOnesUserName,
          fetchTasks, fetchFilledHours, fetchTasksByUuids,
          fetchTransitions, pickTransition, executeTransition,
          fetchItalentAttendance, parseItalentAttendance,
@@ -21,17 +21,14 @@ const WD_NAMES = ["周日", "周一", "周二", "周三", "周四", "周五", "�
 // 加超时保护：8 秒内无响应视为失败，避免 popup 卡在"检查中"
 // 副作用1: 若从 finalUrl 中识别到 team_uuid，会自动保存到 storage（实现自动读取）
 // 副作用2: 若从 HTML 中提取到 ones-lt token，会自动保存到 storage（让后续 OQL 能带 Authorization）
-async function probeOnesLogin() {
+async function probeOnesLogin(signal) {
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 8000);
     const resp = await fetch("https://ones.reachauto.com/project/", {
       method: "GET",
       credentials: "include",
       redirect: "follow",
-      signal: controller.signal
+      signal
     });
-    clearTimeout(timeoutId);
     // 检查最终 URL（如果被重定向到登录页，说明未登录）
     const finalUrl = resp.url || "";
     if (finalUrl.includes("/login") || finalUrl.includes("/signin")) {
@@ -68,8 +65,10 @@ async function probeOnesLogin() {
       if (token) {
         // 解析 JWT 拿到 org_user_uuid（与 Python 原版一致）
         const uid = jwtUserId(token);
-        if (uid) {
-          await saveConfig({ auth_token: token, user_id: uid });
+        const exp = jwtExp(token);
+        if (uid && (!exp || exp > Date.now() / 1000)) {
+          const cfg = await loadConfig();
+          await saveConfig({ auth_token: token, user_id: uid, user_name: cfg.user_id === uid ? cfg.user_name : "" });
           return { ok: true, userId: uid, authToken: token, source: "probe" };
         }
       }
@@ -85,8 +84,8 @@ async function probeOnesLogin() {
 // 返回当前认证状态
 // 关键：必须有 auth_token + user_id 才算真正登录（OQL 需要 Authorization 头 + Ones-User-Id 头）
 // 插件会自动从 Chrome Cookies 中捕获 ones-lt 和 ones-ids-sid，并解析 user_id
-export async function checkAuth() {
-  let cfg = await loadConfig();
+export async function checkAuth({ probe = true, signal = AbortSignal.timeout(8000) } = {}) {
+  const cfg = await loadConfig();
 
   // 1. 优先尝试从浏览器 Chrome Cookies 直接捕获 ones-lt, ones-ids-sid, ones-org-uuid
   let cookieData = null;
@@ -95,50 +94,55 @@ export async function checkAuth() {
   } catch (e) {}
 
   let authToken = (cookieData && cookieData.auth_token) || cfg.auth_token || "";
+  // 页面刚同步了新凭据时，浏览器中可能还留着同一用户的过期 Cookie。
+  const cookieExp = jwtExp(authToken);
+  const nowSeconds = Date.now() / 1000;
+  if (cookieExp && cookieExp <= nowSeconds && jwtExp(cfg.auth_token) > nowSeconds &&
+      jwtUserId(authToken) === jwtUserId(cfg.auth_token)) {
+    authToken = cfg.auth_token;
+  }
   let sessionId = (cookieData && cookieData.session_id) || cfg.session_id || "";
-  let orgUuid = (cookieData && cookieData.org_uuid) || cfg.org_uuid || "6ZKXo9yg";
-  let userId = jwtUserId(authToken) || cfg.user_id || "";
+  const orgUuid = (cookieData && cookieData.org_uuid) || cfg.org_uuid || "6ZKXo9yg";
+  let userId = jwtUserId(authToken) || (cookieData?.auth_token === authToken && cookieData.user_id) ||
+               (cfg.auth_token === authToken && cfg.user_id) || "";
   let userName = cfg.user_name || "";
 
-  // 2. 检查 token 是否有效
-  if (authToken) {
-    const exp = jwtExp(authToken);
-    const now = Math.floor(Date.now() / 1000);
-
-    // 如果 token 已过期
-    if (exp && exp < now) {
-      // 尝试用 session_id 刷新
-      const newToken = await tryRefreshToken({ auth_token: authToken, session_id: sessionId, org_uuid: orgUuid });
-      if (newToken) {
-        authToken = newToken;
-        userId = jwtUserId(newToken) || userId;
-        await saveConfig({ auth_token: newToken, user_id: userId });
-        if (!userName) userName = await fetchAndCacheUserName({ ...cfg, auth_token: newToken, user_id: userId });
-        return { ok: true, userId, userName, authToken, sessionId, refreshed: true };
-      }
-      
-      // 刷新失败：清除本地已失效的 Token，接触锁死，继续向下走降级探测流程
+  // 短期令牌可能已从 Cookie 中消失，但浏览器的登录会话仍能续期。
+  const exp = jwtExp(authToken);
+  const expired = exp > 0 && exp <= nowSeconds;
+  let refreshed = false;
+  if (expired || (!authToken && sessionId)) {
+    const newToken = await tryRefreshToken({ auth_token: authToken, session_id: sessionId, org_uuid: orgUuid }, signal);
+    const newExp = jwtExp(newToken);
+    const newUserId = jwtUserId(newToken) || (expired ? userId : cookieData?.user_id);
+    if (newToken && newUserId && (!newExp || newExp > Date.now() / 1000)) {
+      authToken = newToken;
+      userId = newUserId;
+      refreshed = true;
+    } else {
       authToken = "";
-      userId = "";
-      await saveConfig({ auth_token: "", user_id: "" });
-    } else if (userId) {
-      // Token 未过期且 userId 存在 -> 认定成功登录
-      const updates = {};
-      if (authToken !== cfg.auth_token) updates.auth_token = authToken;
-      if (sessionId !== cfg.session_id) updates.session_id = sessionId;
-      if (orgUuid !== cfg.org_uuid) updates.org_uuid = orgUuid;
-      if (userId !== cfg.user_id) updates.user_id = userId;
-      if (Object.keys(updates).length > 0) await saveConfig(updates);
-
-      if (!userName) {
-        fetchAndCacheUserName({ ...cfg, auth_token: authToken, user_id: userId }).catch(() => {});
-      }
-      return { ok: true, userId, userName: userName || userId, authToken, sessionId };
     }
   }
 
+  if (authToken && userId) {
+    const updates = {};
+    if (authToken !== cfg.auth_token) updates.auth_token = authToken;
+    if (sessionId !== cfg.session_id) updates.session_id = sessionId;
+    if (orgUuid !== cfg.org_uuid) updates.org_uuid = orgUuid;
+    if (userId !== cfg.user_id) {
+      updates.user_id = userId;
+      updates.user_name = userName = "";
+    }
+    if (Object.keys(updates).length > 0) await saveConfig(updates);
+    if (!userName) {
+      fetchAndCacheUserName({ ...cfg, ...updates }).catch(() => {});
+    }
+    return { ok: true, userId, userName, authToken, sessionId, refreshed };
+  }
+
   // 3. 降级：若无有效 token，发请求触发浏览器携带最新登录 Session/Cookie 并重新扫描
-  const probe = await probeOnesLogin();
+  if (!probe || signal.aborted) return { ok: false };
+  const loginPage = await probeOnesLogin(signal);
 
   // 探测请求完成后，再次从 Cookie 尝试抓取（因为 probe 请求可能让浏览器刷写入了最新 Cookie）
   let latestCookieData = null;
@@ -150,27 +154,27 @@ export async function checkAuth() {
     const latestToken = latestCookieData.auth_token;
     const exp = jwtExp(latestToken);
     const now = Math.floor(Date.now() / 1000);
-    if (!exp || exp > now) {
+    const latestUserId = jwtUserId(latestToken) || latestCookieData.user_id;
+    if (latestUserId && (!exp || exp > now)) {
       authToken = latestToken;
-      userId = jwtUserId(latestToken);
+      userId = latestUserId;
       sessionId = latestCookieData.session_id || sessionId;
-      await saveConfig({ auth_token: authToken, user_id: userId, session_id: sessionId });
-      if (!userName) userName = await fetchAndCacheUserName({ ...cfg, auth_token: authToken, user_id: userId });
+      if (cfg.user_id !== userId) userName = "";
+      await saveConfig({ auth_token: authToken, user_id: userId, user_name: userName, session_id: sessionId });
+      if (!userName) fetchAndCacheUserName({ ...cfg, auth_token: authToken, user_id: userId }).catch(() => {});
       return { ok: true, userId, userName, authToken, sessionId };
     }
   }
 
-  if (probe.ok) {
-    if (probe.authToken && probe.userId) {
-      await saveConfig({ auth_token: probe.authToken, user_id: probe.userId });
-      if (!userName) userName = await fetchAndCacheUserName({ ...cfg, auth_token: probe.authToken, user_id: probe.userId });
-      return { ok: true, userId: probe.userId, userName, authToken: probe.authToken, sessionId };
-    }
+  if (loginPage.ok && loginPage.authToken && loginPage.userId) {
+    if (cfg.user_id !== loginPage.userId) userName = "";
+    if (!userName) fetchAndCacheUserName({ ...cfg, auth_token: loginPage.authToken, user_id: loginPage.userId }).catch(() => {});
+    return { ok: true, userId: loginPage.userId, userName, authToken: loginPage.authToken, sessionId };
   }
 
   return {
     ok: false,
-    reason: probe.error ? `探测失败: ${probe.error}` : "未在浏览器中获取到有效的 ONES 登录凭证，请先在浏览器中登录 ones.reachauto.com",
+    reason: loginPage.error ? `探测失败: ${loginPage.error}` : "未在浏览器中获取到有效的 ONES 登录凭证，请先在浏览器中登录 ones.reachauto.com",
     userId: "", userName: "", authToken: "", sessionId
   };
 }
@@ -180,7 +184,7 @@ export async function checkAuth() {
 async function fetchAndCacheUserName(cfg) {
   try {
     const info = await fetchOnesUserName(cfg, false);
-    if (info && info.name) {
+    if (info?.name && (await loadConfig()).user_id === cfg.user_id) {
       await saveConfig({ user_name: info.name });
       return info.name;
     }
@@ -227,68 +231,34 @@ export async function initMonth(year, month) {
   return { cfg, year, month, wdays: wdayStrs, capacity };
 }
 
-// 北森考勤系统状态检查（用于 options 页面显示 + 自动探测用户）
-// 返回 { ok, hasCookie, cookieCount, userId, userText, reason }
-// 北森考勤系统状态检查（用于 options 页面显示 + 自动探测用户）
-export async function checkItalentStatus(debug = false) {
+export async function checkItalentStatus(sync = false) {
   const cfg = await loadConfig();
-
-  // 1. 先检索浏览器中是否存在北森 Cookie
-  let cookieStr = "";
-  try {
-    const italentCookies = await readItalentCookies();
-    cookieStr = italentCookies.cookieStr;
-  } catch (e) {}
-
-  if (!cookieStr) {
-    return { ok: false, reason: "未登录北森（未在浏览器检测到 Cookie）" };
-  }
-
-  // 2. 通过 API 动态检测登录身份并验证 Session 是否依然有效
-  let userId = cfg.italent_user_id || "";
-  let userText = cfg.italent_user_text || "";
-
-  try {
-    const detected = await detectItalentUser(cookieStr, debug);
-    if (detected) {
-      userId = detected.userId;
-      userText = detected.userText || userId;
-      await saveConfig({ italent_user_id: userId, italent_user_text: userText });
-    } else if (!userId) {
-      return { ok: false, reason: "登录凭证已失效（请在浏览器重新登录 cloud.italent.cn）" };
-    }
-  } catch (e) {
-    if (!userId) {
-      return { ok: false, reason: `探测失败: ${e.message}` };
-    }
-  }
-
-  return {
-    ok: true,
-    userId,
-    userText,
-    reason: userId ? `已登录，用户：${userText}` : "已登录"
-  };
+  const credentials = await readItalentCredentials(cfg, sync);
+  if (!credentials) return { ok: false, skipped: true };
+  return { ok: true, userId: credentials.userId, userText: credentials.userText,
+           cookieCount: Object.keys(credentials.raw).length };
 }
 
 // 步骤2：获取考勤系统加班数据（直连 TableList 接口，不再额外重复预先探测）
-export async function fetchAttendanceData(cfg, year, month, debug = false) {
-  const freshCfg = await loadConfig();
-  const mergedCfg = { ...cfg, ...freshCfg };
-
-  const res = await fetchItalentAttendance(mergedCfg, year, month, debug);
+export async function fetchAttendanceData(cfg, year, month, debug = false, sync = false) {
+  const res = await fetchItalentAttendance(cfg, year, month, debug, sync);
   if (!res || !res.data) {
-    return { ok: false, reason: (res && res.reason) || "无法连通北森考勤接口", overtimeMap: {} };
+    return { ok: false, skipped: !!res?.skipped, needsLogin: !!res?.needsLogin,
+             reason: res?.reason || "无法连通北森考勤接口", overtimeMap: {} };
   }
-  const overtimeMap = parseItalentAttendance(res.data, year, month, debug, mergedCfg);
+  const overtimeMap = parseItalentAttendance(res.data, year, month, debug, cfg);
   const totalOt = Object.values(overtimeMap).reduce((a, b) => a + b, 0);
   return { ok: true, overtimeMap, totalOt };
 }
 
 // 步骤3：查询本月已填工时
 export async function fetchFilled(cfg, teamUuid, year, month, debug = false) {
-  const result = await fetchFilledHours(cfg, teamUuid, year, month, debug);
-  if (result === null) return { ok: false, reason: "查询失败（token 可能已过期）" };
+  let result;
+  try {
+    result = await fetchFilledHours(cfg, teamUuid, year, month, debug);
+  } catch (err) {
+    return { ok: false, reason: err.message };
+  }
   const byTask = result._by_task || {};
   let total = 0;
   for (const [k, v] of Object.entries(result)) {
@@ -306,7 +276,7 @@ export async function fetchTaskList(cfg, teamUuid, debug = false) {
   const reason = result.reason || "";
   // 只有 HTTP 200 且确实没查到任务，才算"未找到任务"
   // 401/403/404/0 都算认证或请求失败
-  if (code === 200) {
+  if (code === 200 && !reason) {
     return { ok: true, tasks, code, reason: tasks.length === 0 ? "本月暂无未完成任务" : "" };
   }
   return { ok: false, tasks, code, reason: reason || `查询失败（HTTP ${code}）` };
@@ -478,10 +448,10 @@ export function filterMonthFullCandidates(cfg, tasks, year, month) {
 // 返回 { byDate, byTask, total, filledDays, taskRows: [...] }
 export async function refreshFinalStatus(cfg, teamUuid, year, month, wdays, capacity, tasks, debug = false) {
   await sleep(1000); // 等服务器处理
-  const result = await fetchFilledHours(cfg, teamUuid, year, month, debug);
-  if (result === null) return { ok: false };
-
-  const byTask = result._by_task || {};
+  const filled = await fetchFilled(cfg, teamUuid, year, month, debug);
+  if (!filled.ok) return filled;
+  const result = filled.byDate;
+  const byTask = filled.byTask;
   let total = 0;
   for (const [k, v] of Object.entries(result)) {
     if (k !== "_by_task") total += v;

@@ -7,6 +7,7 @@ import {
   refreshFinalStatus, dateToStr, weekdayName, checkAuth
 } from "./engine.js";
 import { findStep } from "./workflow.js";
+import { fetchIssueTypes } from "./api.js";
 import { applyI18n, t } from "./i18n.js";
 
 // 注入 i18n 文案
@@ -34,13 +35,16 @@ const state = {
 
   attendance: null,        // {ok, overtimeMap, totalOt?}
   filled: null,            // {ok, byDate, byTask, total}
-  tasks: [],               // 任务列表
+  taskList: null,
+  taskTypesLoaded: false,
+  get tasks() { return this.taskList?.tasks || []; },
 
   // 用户在步骤2中调整的工时 {uuid: hours}
   taskHours: {},
   overtimeHours: {},
   userNormalHours: {},
   userOvertimeHours: {},
+  otherNormalTasksExpanded: false,
 
   // 分配结果
   entries: [],
@@ -51,6 +55,7 @@ const state = {
   submitResult: null,
 
   // 流转状态
+  startingTasks: false,
   _transitionsLoaded: false,
   _stage1Result: null,
   _stage2Candidates: null,
@@ -70,6 +75,7 @@ const btnRefresh = document.getElementById("btnRefresh");
 const btnDryRun = document.getElementById("btnDryRun");
 const btnNext = document.getElementById("btnNext");
 const mainPanel = document.getElementById("mainPanel");
+const userBadge = document.getElementById("userBadge");
 
 const statCapacity = document.getElementById("statCapacity");
 const statFilled = document.getElementById("statFilled");
@@ -141,8 +147,18 @@ function setStep(n) {
   render();
 }
 
+async function ensureTaskTypes() {
+  if (state.taskTypesLoaded) return;
+  const loadId = activeLoad;
+  await fetchIssueTypes(state.cfg, state.teamUuid, state.tasks, state.debug);
+  if (loadId === activeLoad) state.taskTypesLoaded = true;
+}
+
 async function startTodoTasks(todoTasks, reRender = true) {
-  if (!todoTasks || todoTasks.length === 0) return;
+  if (!todoTasks?.length || state.startingTasks) return;
+  const loadId = activeLoad;
+  state.startingTasks = true;
+  updateNextBtn();
   const btn1 = document.getElementById("btnStartTodoTasks");
   const btn2 = document.getElementById("btnStartTodoStep2");
   if (btn1) { btn1.disabled = true; btn1.textContent = "正在启动..."; }
@@ -150,7 +166,10 @@ async function startTodoTasks(todoTasks, reRender = true) {
 
   showToast(`正在启动 ${todoTasks.length} 个未开始任务...`, "info");
   try {
+    await ensureTaskTypes();
+    if (loadId !== activeLoad) return;
     const result = await batchStatusUpdate(state.cfg, state.teamUuid, todoTasks, state.debug);
+    if (loadId !== activeLoad) return;
     if (!state._stage1Result) {
       state._stage1Result = result;
     } else {
@@ -168,29 +187,34 @@ async function startTodoTasks(todoTasks, reRender = true) {
       showToast(`未找到匹配的工作流步骤，已跳过`, "warning");
     }
   } catch (err) {
+    if (loadId !== activeLoad) return;
     console.error("Start todo tasks error:", err);
     showToast(`启动任务时出错: ${err.message}`, "error");
   } finally {
-    if (reRender) render();
+    if (loadId === activeLoad) {
+      state.startingTasks = false;
+      if (reRender) render();
+    }
   }
 }
 
 async function goNext() {
   if (state.step === 1) {
+    if (!canPlanHours() || state.startingTasks) return;
     // 阶段1：未开始任务启动（对齐命令行逻辑：在规划工时前询问是否启动）
     const todoTasks = (state.tasks || []).filter(t => t._category === "to_do");
     if (todoTasks.length > 0 && !state.dryRun) {
       const ok = confirm(`检测到 ${todoTasks.length} 个任务处于「未开始」状态。\n\n是否立即启动为「进行中」？（与命令行逻辑一致，推荐启动）\n- 点击【确定】：调用 API 自动启动任务为进行中\n- 点击【取消】：暂不启动，直接进入工时规划`);
       if (ok) {
-        btnNext.disabled = true;
-        try {
-          await startTodoTasks(todoTasks, false);
-        } finally {
-          btnNext.disabled = false;
-        }
+        const loadId = activeLoad;
+        await startTodoTasks(todoTasks, false);
+        if (loadId !== activeLoad) return;
       }
     }
-    // 数据已加载，进入步骤2
+    // 进入规划时固定考勤依据，避免迟到的响应改变已经填写的加班分配。
+    if (!state.attendance) {
+      state.attendance = { ok: false, skipped: true, reason: "进入规划时北森考勤尚未返回，本次按每日加班上限分配" };
+    }
     setStep(2);
   } else if (state.step === 2) {
     // 保存工时输入，进入步骤3
@@ -239,15 +263,17 @@ async function goNext() {
 
 // === Banner 摘要实时更新 ===
 
-function updateBannerStats({ capacity, filled, plannedNormal = 0, plannedOt = 0, attendance } = {}) {
-  const cap = capacity !== undefined ? capacity : state.capacity;
-  if (statCapacity) statCapacity.textContent = `${cap}h`;
+function updateBannerStats({ filled, plannedNormal = 0, plannedOt = 0 } = {}) {
+  const cap = state.capacity;
+  if (statCapacity) statCapacity.textContent = state.cfg ? `${cap}h` : "—";
 
-  const totalFilled = filled !== undefined ? filled : (state.filled?.ok ? state.filled.total : 0);
+  const totalFilled = filled ?? (state.filled?.ok ? state.filled.total : null);
   const totalPlanned = plannedNormal + plannedOt;
 
   if (statFilled) {
-    if (totalPlanned > 0) {
+    if (totalFilled === null) {
+      statFilled.textContent = "—";
+    } else if (totalPlanned > 0) {
       statFilled.textContent = `${totalFilled.toFixed(1)}h (+${totalPlanned.toFixed(1)}h)`;
     } else {
       statFilled.textContent = `${totalFilled.toFixed(1)}h`;
@@ -255,9 +281,11 @@ function updateBannerStats({ capacity, filled, plannedNormal = 0, plannedOt = 0,
   }
 
   if (statGap) {
-    const effectiveNormalFilled = totalFilled + plannedNormal;
-    const gap = cap - effectiveNormalFilled;
-    if (gap > 0.01) {
+    const gap = cap - (totalFilled + plannedNormal);
+    if (totalFilled === null) {
+      statGap.textContent = "—";
+      statGap.className = "value";
+    } else if (gap > 0.01) {
       statGap.textContent = `${t("dashboardGapRemain", "还差")} ${gap.toFixed(1)}h`;
       statGap.className = "value warn";
     } else {
@@ -268,31 +296,85 @@ function updateBannerStats({ capacity, filled, plannedNormal = 0, plannedOt = 0,
   }
 
   if (statOvertime) {
-    const att = attendance !== undefined ? attendance : state.attendance;
-    if (att && att.ok) {
+    const att = state.attendance;
+    if (!att) {
+      statOvertime.textContent = "—";
+      statOvertime.title = "";
+      statOvertime.style.color = "";
+    } else if (att.ok) {
       const otTotal = att.totalOt || 0;
       statOvertime.textContent = plannedOt > 0 ? `${otTotal.toFixed(1)}h (已排${plannedOt.toFixed(1)}h)` : `${otTotal.toFixed(1)}h`;
       statOvertime.title = `北森考勤连通成功！含 ${Object.keys(att.overtimeMap || {}).length} 天加班数据（共 ${otTotal.toFixed(1)}h）。超出考勤部分将按每日上限 +${state.cfg?.overtime_daily_max || 4}h 兜底分配`;
       statOvertime.style.color = "";
     } else {
-      statOvertime.textContent = plannedOt > 0 ? `已排 ${plannedOt.toFixed(1)}h` : t("dashboardOvertimeDisabled", "未获取");
-      statOvertime.title = (att && att.reason) || "无法获取考勤数据，加班将按每日上限模式分配";
-      statOvertime.style.color = (att && att.ok) ? "" : "var(--color-text-secondary)";
+      const status = att.skipped ? t("dashboardAttendanceSkipped", "已跳过") : t("dashboardOvertimeDisabled", "未获取");
+      statOvertime.textContent = plannedOt > 0 ? `已排 ${plannedOt.toFixed(1)}h` : status;
+      statOvertime.title = att.reason || "无法获取考勤数据，加班将按每日上限模式分配";
+      statOvertime.style.color = "var(--color-text-secondary)";
     }
   }
 }
 
 // === 加载数据 ===
 
+let activeLoad = 0;
+
+// 从北森标签页返回时，只更新第 1 步的考勤。已开始规划时沿用当时的依据。
+globalThis.addEventListener?.("focus", () => {
+  if (state.attendance?.skipped || state.attendance?.needsLogin) loadAttendance();
+});
+
+async function loadAttendance(sync = false) {
+  if (!state.cfg || state.step !== 1) return;
+  const { cfg, year, month, debug } = state;
+  const loadId = activeLoad;
+  if (state.attendance) {
+    state.attendance = null;
+    render();
+  }
+  const result = await fetchAttendanceData(cfg, year, month, debug, sync)
+    .catch(e => ({ ok: false, reason: e.message || String(e) }));
+  if (loadId === activeLoad && state.step === 1) {
+    state.attendance = result;
+    render();
+  }
+}
+
+function canPlanHours() {
+  return state.taskList?.ok && state.filled?.ok;
+}
+
+function showAccount(userId, userName) {
+  userBadge.textContent = userName && userName !== userId ? `👤 ${userName}` : `ID: ${userId}`;
+  userBadge.style.display = "inline-block";
+}
+
+chrome.storage.onChanged?.addListener((changes, area) => {
+  const cfg = changes.config?.newValue;
+  if (area === "local" && cfg?.user_id && cfg.user_id === state.cfg?.user_id) {
+    showAccount(cfg.user_id, cfg.user_name);
+  }
+});
+
 async function loadAll() {
+  const loadId = ++activeLoad;
+  const { year, month, debug } = state;
+  state.cfg = null;
+  userBadge.style.display = "none";
+  state.taskList = null;
+  state.taskTypesLoaded = false;
+  state.filled = null;
+  state.attendance = null;
   state.taskHours = {};
   state.overtimeHours = {};
   state.userNormalHours = {};
   state.userOvertimeHours = {};
+  state.otherNormalTasksExpanded = false;
   state.entries = [];
   state.overtimeEntries = [];
   state.submitResult = null;
   state.isSubmitting = false;
+  state.startingTasks = false;
   state._transitionsLoaded = false;
   state._stage1Result = null;
   state._stage2Candidates = null;
@@ -301,66 +383,52 @@ async function loadAll() {
   state.finalStatus = null;
 
   setStep(1);
-  mainPanel.innerHTML = `<div class="empty-state"><span class="loading"></span> ${t("dashboardLoading", "正在加载数据...")}</div>`;
+
+  function display(key, result) {
+    if (loadId !== activeLoad || state.step !== 1) return;
+    state[key] = result;
+    render();
+  }
+
+  async function loadSection(key, request) {
+    let result;
+    try {
+      result = await request;
+    } catch (e) {
+      result = { ok: false, reason: e.message || String(e) };
+    }
+    display(key, result);
+  }
 
   try {
     // 先检查认证状态，确保 auth_token / user_id 已就绪（必要时自动刷新 token）
     // 这一步是用浏览器 cookie 换取 API 可用的 token，是自动读取的关键环节
     const auth = await checkAuth();
+    if (loadId !== activeLoad) return;
     if (!auth.ok) {
-      mainPanel.innerHTML = `<div class="empty-state" style="color:var(--color-danger)">${auth.reason || "未登录"}，请先在浏览器中登录 ones.reachauto.com</div>`;
+      mainPanel.innerHTML = `<div class="empty-state" style="color:var(--color-danger)">${escapeHtml(auth.reason || "未登录")}，请先在浏览器中登录 ones.reachauto.com</div>`;
       return;
     }
 
-    const userBadge = document.getElementById("userBadge");
-    if (userBadge) {
-      const displayName = auth.userName || "";
-      if (displayName) {
-        userBadge.textContent = `👤 ${displayName}`;
-        userBadge.style.display = "inline-block";
-      } else {
-        userBadge.style.display = "none";
-      }
-    }
-
     // 初始化月份（此时 buildCfg 会读到 checkAuth 刚写入的 token）
-    const monthData = await initMonth(state.year, state.month);
+    const monthData = await initMonth(year, month);
+    if (loadId !== activeLoad) return;
     state.cfg = monthData.cfg;
+    showAccount(state.cfg.user_id, state.cfg.user_name || auth.userName);
     state.teamUuid = state.cfg.team_uuid || "SpBJdKsD";
     state.wdays = monthData.wdays;
     state.capacity = monthData.capacity;
 
-    // 并行加载考勤、已填工时、任务
-    const [att, filled, taskList] = await Promise.all([
-      fetchAttendanceData(state.cfg, state.year, state.month, state.debug),
-      fetchFilled(state.cfg, state.teamUuid, state.year, state.month, state.debug),
-      fetchTaskList(state.cfg, state.teamUuid, state.debug)
-    ]);
-
-    state.attendance = att;
-    state.filled = filled;
-    state.tasks = taskList.tasks || [];
-
-    // 更新摘要 Banner
-    updateBannerStats({
-      capacity: state.capacity,
-      filled: filled.ok ? filled.total : 0,
-      attendance: att
-    });
-
-    if (!att.ok) {
-      showToast(`考勤组件提示: ${att.reason}`, "warning");
-    }
-    if (!filled.ok) {
-      showToast(filled.reason || "已填工时查询失败", "error");
-    }
-    if (!taskList.ok) {
-      showToast(taskList.reason || "未找到任务", "warning");
-    }
-
     render();
+    const { cfg, teamUuid } = state;
+    await Promise.all([
+      loadSection("taskList", fetchTaskList(cfg, teamUuid, debug)),
+      loadSection("filled", fetchFilled(cfg, teamUuid, year, month, debug)),
+      loadAttendance()
+    ]);
   } catch (e) {
-    mainPanel.innerHTML = `<div class="empty-state" style="color:var(--color-danger)">加载失败: ${e.message}</div>`;
+    if (loadId !== activeLoad) return;
+    mainPanel.innerHTML = `<div class="empty-state" style="color:var(--color-danger)">加载失败: ${escapeHtml(e.message)}</div>`;
   }
 }
 
@@ -587,9 +655,10 @@ function updateNextBtn() {
 
   if (state.step === 1) {
     nextLabel = t("dashboardNextBtn", "下一步");
-    nextDisabled = !state.filled;
+    nextDisabled = !canPlanHours() || state.startingTasks;
   } else if (state.step === 2) {
     nextLabel = t("dashboardCalcBtn", "计算分配");
+    nextDisabled = state.startingTasks;
   } else if (state.step === 3) {
     nextLabel = state.dryRun ? t("dashboardPreviewDone", "完成预览") : t("dashboardNextBtn", "下一步");
   } else if (state.step === 4) {
@@ -616,30 +685,44 @@ function updateNextBtn() {
 }
 
 function renderStep1() {
-  if (!state.filled) {
-    mainPanel.innerHTML = `<div class="empty-state"><span class="loading"></span> 加载中...</div>`;
+  updateBannerStats();
+  if (!state.cfg) {
+    mainPanel.innerHTML = `<div class="empty-state"><span class="loading"></span> ${t("dashboardLoading", "正在加载数据...")}</div>`;
     return;
   }
   const html = [];
 
   // 考勤状态
+  const attendance = state.attendance;
   html.push(`<div class="section-title">考勤系统 <span class="badge">${
-    state.attendance.ok ? `已获取 ${state.attendance.totalOt || 0}h 加班` :
-    "未获取（请在浏览器登录 www.italent.cn/portal）"
-  }</span></div>`);
+    !attendance ? "查询中… 现在进入规划将按每日加班上限分配" : attendance.ok ? `已获取 ${attendance.totalOt || 0}h 加班` :
+    escapeHtml(attendance.reason || "未获取")
+  }</span>`);
+  if (attendance && !attendance.ok) {
+    if (attendance.skipped || attendance.needsLogin) {
+      html.push(`<a href="https://www.italent.cn/portal/" target="_blank" rel="noopener">${t("dashboardOpenItalent", "打开北森")}</a>`);
+    }
+    html.push(`<button class="btn-secondary btn-sm" id="btnRetryAttendance">${t("dashboardRetryAttendance", "重试考勤")}</button>`);
+  }
+  html.push("</div>");
 
   // 已填工时状态
   html.push(`<div class="section-title">已填工时 <span class="badge">${
-    state.filled.ok ? `共 ${state.filled.total.toFixed(1)}h` : "查询失败"
+    !state.filled ? "查询中… 读取后可进入规划" : state.filled.ok ? `共 ${state.filled.total.toFixed(1)}h` :
+    `${escapeHtml(state.filled.reason || "查询失败")} · 请点「重新加载」重试`
   }</span></div>`);
 
   // 任务列表预览
-  if (state.tasks.length > 0) {
+  if (!state.taskList) {
+    html.push('<div class="empty-state"><span class="loading"></span> 正在查询活跃任务…</div>');
+  } else if (state.taskList.ok === false) {
+    html.push(`<div class="empty-state">任务查询失败：${escapeHtml(state.taskList.reason)}</div>`);
+  } else if (state.tasks.length > 0) {
     const todoTasks = state.tasks.filter(t => t._category === "to_do");
     if (todoTasks.length > 0) {
       html.push(`<div class="section-desc warn" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px">
         <div><strong>⚠️ 待启动任务</strong>：检测到 <b>${todoTasks.length}</b> 个任务处于「未开始」状态。建议在规划工时前先启动为「进行中」。</div>
-        <button class="btn-primary btn-sm" id="btnStartTodoTasks" style="white-space:nowrap;margin-left:14px;cursor:pointer">一键启动任务 (未开始 → 进行中)</button>
+        <button class="btn-primary btn-sm" id="btnStartTodoTasks" ${state.taskList.ok && !state.startingTasks ? "" : "disabled"} style="white-space:nowrap;margin-left:14px;cursor:pointer">${state.startingTasks ? "正在启动…" : "一键启动任务 (未开始 → 进行中)"}</button>
       </div>`);
     }
 
@@ -650,13 +733,14 @@ function renderStep1() {
       <th class="col-remain">剩余预计</th><th class="col-filed">本月已填</th>
     </tr></thead><tbody>`);
     for (const t of state.tasks) {
-      const filed = state.filled.ok ? (state.filled.byTask[t.uuid] || 0) : 0;
+      const filed = state.filled?.byTask?.[t.uuid];
+      const filedText = filed > 0 ? `${filed.toFixed(1)}h` : (state.filled ? "—" : "…");
       html.push(`<tr>
         <td>${escapeHtml(t._proj || "")}</td>
         <td>${escapeHtml(t.summary || "")}</td>
         <td><span class="status-badge ${t._category}">${escapeHtml(t._status_name || "")}</span></td>
         <td class="col-remain">${t._remaining > 0 ? t._remaining.toFixed(0) + "h" : "-"}</td>
-        <td class="col-filed">${filed > 0 ? filed.toFixed(1) + "h" : "-"}</td>
+        <td class="col-filed">${filedText}</td>
       </tr>`);
     }
     html.push(`</tbody></table></div>`);
@@ -666,6 +750,7 @@ function renderStep1() {
 
   mainPanel.innerHTML = html.join("");
 
+  document.getElementById("btnRetryAttendance")?.addEventListener("click", () => loadAttendance(true));
   const btnStart = document.getElementById("btnStartTodoTasks");
   if (btnStart) {
     btnStart.addEventListener("click", () => {
@@ -703,34 +788,42 @@ function renderStep2() {
   } else {
     html.push(`<div class="section-title">① 普通工时规划 <span class="badge">月度常规缺口 ${monthRemain.toFixed(1)}h</span> <span class="badge" id="badgeNormalPlanned">本次已排 0.0h</span></div>`);
     html.push(`<div class="section-desc">📌 <strong>普通工时（常规出勤）</strong>：按工作日每天上限 8.0h 排期，用于满足本月标准在勤容量。系统已根据任务剩余预计自动分摊。</div>`);
-    html.push(`<div class="card"><table class="table task-table">`);
-    html.push(`<thead><tr>
-      <th class="col-proj">项目</th><th>任务</th><th class="col-status">状态</th>
-      <th class="col-remain">总剩余预计</th><th class="col-filed">本月已填</th>
-      <th class="col-hours">
-        <div>普通工时 (h)</div>
-        <div class="col-subtext">8h/天上限 · 满额止</div>
-      </th>
-    </tr></thead><tbody>`);
+    const normalRows = [];
+    const otherRows = [];
     for (const t of state.tasks) {
       const def = defaults[t.uuid] || { hours: 0, filed: 0, taskRem: 0 };
-      if (def.taskRem <= 0 && def.filed <= 0) continue; // 无剩余也无已填，跳过
       const userVal = state.userNormalHours[t.uuid] !== undefined ? state.userNormalHours[t.uuid] : def.hours;
-      html.push(`<tr>
+      const isOther = def.taskRem <= 0 && def.filed <= 0;
+      const rows = isOther ? otherRows : normalRows;
+      rows.push(`<tr>
         <td>${escapeHtml(t._proj || "")}</td>
         <td>${escapeHtml(t.summary || "")}</td>
         <td><span class="status-badge ${t._category}">${escapeHtml(t._status_name || "")}</span></td>
-        <td class="col-remain">${def.taskRem > 0 ? def.taskRem.toFixed(0) + "h" : "-"}</td>
-        <td class="col-filed">${def.filed > 0 ? def.filed.toFixed(1) + "h" : "-"}</td>
+        ${isOther ? "" : `<td class="col-remain">${def.taskRem > 0 ? def.taskRem.toFixed(0) + "h" : "-"}</td>
+        <td class="col-filed">${def.filed > 0 ? def.filed.toFixed(1) + "h" : "-"}</td>`}
         <td class="col-hours">
           <input class="input hours-input" type="number" min="0" step="0.5"
             data-task-uuid="${escapeHtml(t.uuid)}"
-            value="${userVal}" placeholder="0"
+            value="${userVal}" placeholder="0" aria-label="${escapeHtml(t._display || t.summary)}的普通工时（小时）"
             title="工作日每日最多填报 8.0h，用于满足月度常规出勤容量" />
         </td>
       </tr>`);
     }
-    html.push(`</tbody></table></div>`);
+    if (normalRows.length) {
+      html.push(`<div class="card"><table class="table task-table"><thead><tr>
+        <th class="col-proj">项目</th><th>任务</th><th class="col-status">状态</th>
+        <th class="col-remain">总剩余预计</th><th class="col-filed">本月已填</th>
+        <th class="col-hours">普通工时 (h)<div class="col-subtext">8h/天上限 · 满额止</div></th>
+        </tr></thead><tbody>`, ...normalRows, `</tbody></table></div>`);
+    }
+    if (otherRows.length) {
+      html.push(`<details class="other-normal-tasks" id="otherNormalTasks"${state.otherNormalTasksExpanded ? " open" : ""}>
+        <summary><strong>其他任务（${otherRows.length}）</strong><span>剩余预计和本月已填均为 0</span></summary>
+        <div class="other-tasks-table"><table class="table task-table" aria-label="其他任务的普通工时"><thead><tr>
+        <th class="col-proj">项目</th><th>任务</th><th class="col-status">状态</th>
+        <th class="col-hours">普通工时 (h)</th>
+        </tr></thead><tbody>`, ...otherRows, `</tbody></table></div></details>`);
+    }
   }
 
   // 2. 加班工时区域（支持考勤优先 + 4h/天 兜底补满）
@@ -786,6 +879,10 @@ function renderStep2() {
 }
 
 function setupStep2Listeners() {
+  const otherTasks = document.getElementById("otherNormalTasks");
+  otherTasks?.addEventListener("toggle", () => {
+    if (otherTasks.isConnected) state.otherNormalTasksExpanded = otherTasks.open;
+  });
   const syncStep2Stats = () => {
     let totalNormal = 0;
     let totalOt = 0;
@@ -989,18 +1086,25 @@ function renderSubmitLog() {
 
 async function renderStep5() {
   if (!state._transitionsLoaded) {
+    const loadId = activeLoad;
     mainPanel.innerHTML = `<div class="empty-state"><span class="loading"></span> 正在计算状态流转候选...</div>`;
     btnNext.disabled = true;
     try {
+      await ensureTaskTypes();
+      if (loadId !== activeLoad) return;
       await doTransitions();
     } catch (e) {
+      if (loadId !== activeLoad) return;
       console.error("Transitions load error:", e);
-      showToast("流转数据计算失败: " + e.message, "error");
-    } finally {
       state._transitionsLoaded = true;
+      mainPanel.innerHTML = `<div class="empty-state">状态流转已跳过：${escapeHtml(e.message)}。点击下一步查看最终状态。</div>`;
       updateNextBtn();
-      renderStep5();
+      return;
     }
+    if (loadId !== activeLoad) return;
+    state._transitionsLoaded = true;
+    updateNextBtn();
+    renderStep5();
     return;
   }
 

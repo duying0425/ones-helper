@@ -6,7 +6,14 @@
 
 import { loadConfig, saveConfig, DEFAULT_CONFIG } from "./src/config.js";
 import { jwtExp, tryRefreshToken } from "./src/api.js";
-import { checkAuth } from "./src/engine.js";
+import { checkAuth, checkItalentStatus } from "./src/engine.js";
+import { connectOnes, finishOnesLogin } from "./src/ones-login.js";
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type !== "connectOnes") return;
+  connectOnes().then(sendResponse, error => sendResponse({ error: error.message }));
+  return true;
+});
 
 // 扩展安装/更新时初始化默认配置
 chrome.runtime.onInstalled.addListener(async (details) => {
@@ -78,21 +85,25 @@ let lastItalentLoggedIn = false;
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (!tab.url) return;
   // 只在页面加载完成时检查
-  if (changeInfo.status !== "complete") return;
+  if (changeInfo.status !== "complete" && !(changeInfo.url && tab.status === "complete")) return;
 
   const url = tab.url;
-  const isOnesPage = url.includes("ones.reachauto.com");
+  const isOnesPage = url.startsWith("https://ones.reachauto.com/");
   const isItalentPage = url.includes("italent.cn");
 
   if (!isOnesPage && !isItalentPage) return;
 
   // ONES 页面：自动从 URL 中提取 team_uuid（用户访问时 URL 形如 /team/{team_uuid}/...）
   if (isOnesPage) {
-    extractAndSaveTeamUuid(url);
+    await extractAndSaveTeamUuid(url);
+    await finishOnesLogin(tabId);
   }
 
   // 延迟 1 秒检查（等 cookie 完全写入）
-  setTimeout(() => checkAndNotifyLogin(), 1000);
+  setTimeout(async () => {
+    if (isOnesPage) await finishOnesLogin(tabId);
+    await checkAndNotifyLogin();
+  }, 1000);
 });
 
 // 从 ONES URL 中提取 team_uuid 并保存到 storage
@@ -128,29 +139,13 @@ async function probeOnesLogin() {
   }
 }
 
-// 用探测请求检查北森登录状态
-async function probeItalentLogin() {
-  try {
-    const resp = await fetch("https://www.italent.cn/", {
-      method: "GET",
-      credentials: "include",
-      redirect: "follow"
-    });
-    const finalUrl = resp.url || "";
-    // 北森未登录会重定向到 passport 登录页
-    if (finalUrl.includes("passport") && finalUrl.includes("login")) return false;
-    return resp.ok;
-  } catch (e) {
-    return false;
-  }
-}
-
 async function checkAndNotifyLogin() {
   try {
-    const [onesOk, italentOk] = await Promise.all([
+    const [onesOk, italent] = await Promise.all([
       probeOnesLogin(),
-      probeItalentLogin()
+      checkItalentStatus()
     ]);
+    const italentOk = italent.ok;
 
     // ONES 状态变化：未登录 → 已登录（仅记录日志和更新 badge，不再弹桌面通知）
     if (onesOk && !lastOnesLoggedIn) {

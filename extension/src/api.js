@@ -1,21 +1,25 @@
 // api.js — ONES / 北森 HTTP 请求封装（移植自 Python _request/_graphql 等）
 // 浏览器扩展中 fetch 自带 Cookie（同域），但仍需手动注入 Authorization / Ones-User-Id
+import { saveConfig } from "./config.js";
 
 const BASE_URL = "https://ones.reachauto.com/project/api/project";
 const OQL_BASE = "https://ones.reachauto.com/project/api/ones-project";
 const GRAPHQL_PATH = "/team/{team}/items/graphql";
 
-// 探测到的北森用户信息缓存（避免每次请求都探测）
-let detectedUserCache = null;
+const ITALENT_PORTAL = "https://www.italent.cn";
+const ITALENT_CLOUD = "https://cloud.italent.cn";
 
 // === Cookie 操作 ===
 
-// 从浏览器读取 ONES 的关键 Cookie
-// 多策略读取：
-//  1. getAll({}) - 普通读取
-//  2. getAll({ partitionKey: null }) - 读取所有 partitioned cookie（CHIPS）
-//  3. getAll({ url: "https://ones.reachauto.com/" }) - 按 URL 读取
-// 合并去重后按 domain / url 过滤 reachauto 相关的凭证 Cookie
+// 对没有 AbortSignal 参数的浏览器 API 限制等待时间。
+export function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Timed out")), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 export async function readOnesCookies() {
   const allCookies = [];
   const seen = new Set();
@@ -29,30 +33,23 @@ export async function readOnesCookies() {
     }
   };
 
-  // 多维度针对性检索：无盲角覆盖各种 domain、subdomain 和 url 组合
   const queries = [
-    { domain: "reachauto.com" },
-    { domain: ".reachauto.com" },
-    { domain: "ones.reachauto.com" },
-    { domain: ".ones.reachauto.com" },
     { url: "https://ones.reachauto.com/project/" },
-    { url: "https://ones.reachauto.com/" },
-    { url: "https://reachauto.com/" },
-    { partitionKey: null },
-    {}
+    { domain: "ones.reachauto.com" },
+    { domain: "reachauto.com" },
+    { domain: "reachauto.com", partitionKey: {} }
   ];
-
-  try {
-    const lists = await Promise.all(queries.map(q => chrome.cookies.getAll(q).catch(() => [])));
-    for (const list of lists) {
-      if (Array.isArray(list)) {
-        for (const c of list) addCookie(c);
-      }
+  const reads = await Promise.allSettled(queries.map(async q =>
+    withTimeout(chrome.cookies.getAll(q), 1000)
+  ));
+  for (const read of reads) {
+    if (read.status === "fulfilled" && Array.isArray(read.value)) {
+      for (const c of read.value) addCookie(c);
     }
-  } catch (e) {}
+  }
 
   // 过滤 reachauto 相关
-  const ones = allCookies.filter(c => c.domain && c.domain.includes("reachauto.com"));
+  const ones = allCookies.filter(c => /^(?:\.)?(?:ones\.|vpn\.)?reachauto\.com$/i.test(c.domain));
 
   const map = {};
   for (const c of ones) map[c.name] = c.value;
@@ -61,7 +58,7 @@ export async function readOnesCookies() {
   let bestToken = map["ones-lt"] || map["ones_lt"] || map["token"] || map["access_token"] || "";
 
   // 2. 遍历所有 JWT 候选 Token (形如 eyJ...)，优先挑选未过期、且过期时间最晚的合法 Token
-  const jwtCandidates = ones.filter(c => c.value && c.value.startsWith("eyJ") && c.value.length > 50);
+  const jwtCandidates = ones.filter(c => c.value?.startsWith("eyJ") && jwtUserId(c.value));
   if (jwtCandidates.length > 0) {
     const now = Math.floor(Date.now() / 1000);
     let maxExp = 0;
@@ -99,29 +96,23 @@ export async function readOnesCookies() {
 export async function readItalentCookies() {
   const queries = [
     { domain: "italent.cn" },
-    { domain: ".italent.cn" },
-    { domain: "cloud.italent.cn" },
-    { domain: ".cloud.italent.cn" },
-    { domain: "www.italent.cn" },
-    { url: "https://cloud.italent.cn/" },
-    { url: "https://www.italent.cn/" }
+    { domain: "italent.cn", partitionKey: { topLevelSite: "https://italent.cn" } }
   ];
   const allCookies = [];
   const seen = new Set();
-  try {
-    const lists = await Promise.all(queries.map(q => chrome.cookies.getAll(q).catch(() => [])));
-    for (const cookies of lists) {
-      if (Array.isArray(cookies)) {
-        for (const c of cookies) {
-          const key = `${c.name}@${c.domain}@${c.path}`;
-          if (!seen.has(key)) {
-            seen.add(key);
-            allCookies.push(c);
-          }
-        }
+  const reads = await Promise.allSettled(queries.map(async q =>
+    withTimeout(chrome.cookies.getAll(q), 1000)
+  ));
+  for (const read of reads) {
+    if (read.status !== "fulfilled") continue;
+    for (const c of read.value || []) {
+      const key = `${c.name}@${c.domain}@${c.path}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        allCookies.push(c);
       }
     }
-  } catch (e) {}
+  }
 
   const raw = {};
   const parts = [];
@@ -132,7 +123,7 @@ export async function readItalentCookies() {
     // 关键加速：北森 Cookie 中形如 key-613220945 的键名直接包含员工工号，直读无需任何网络探测！
     if (!detectedUserId) {
       const m = c.name.match(/^key-(\d{6,12})$/);
-      if (m) detectedUserId = m[1];
+      if (m && c.value) detectedUserId = m[1];
     }
   }
   return {
@@ -145,9 +136,101 @@ export async function readItalentCookies() {
   };
 }
 
+async function readItalentPages() {
+  try {
+    const tabs = await withTimeout(chrome.tabs.query({ url: [`${ITALENT_PORTAL}/portal/*`, `${ITALENT_CLOUD}/attendance*`] }), 1000);
+    return tabs.flatMap(tab => {
+      if (!tab.url || tab.discarded || tab.frozen || tab.incognito) return [];
+      const url = new URL(tab.url);
+      const portalAttendance = url.origin === ITALENT_PORTAL && /^\/portal\/convoy\/attendance\/?$/i.test(url.pathname);
+      const cloudAttendance = url.origin === ITALENT_CLOUD && /^\/attendance(?:\/|$)/i.test(url.pathname);
+      const portalHome = url.origin === ITALENT_PORTAL && /^\/portal\/iTalentHome\/?$/i.test(url.pathname);
+      if (!portalHome && !portalAttendance && !cloudAttendance) return [];
+      const id = url.searchParams.get("xpuid") || "";
+      return [{ tabId: tab.id, userId: /^\d{6,12}$/.test(id) ? id : "", portalHome, attendance: portalAttendance || cloudAttendance }];
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function readItalentDisplayName(userId, refresh = false) {
+  if (!userId) return "";
+  const { italentDisplayName } = await chrome.storage.local.get("italentDisplayName");
+  const cachedName = italentDisplayName?.userId === userId ? italentDisplayName.name : "";
+  if ((cachedName && !refresh) || !chrome.scripting) return cachedName;
+
+  const pages = (await readItalentPages()).filter(page => page.portalHome && page.userId === userId);
+  const names = await Promise.all(pages.map(async page => {
+    try {
+      const [frame] = await withTimeout(chrome.scripting.executeScript({
+        target: { tabId: page.tabId },
+        args: [userId],
+        func: expectedUserId => {
+          if (location.origin !== "https://www.italent.cn" || !/^\/portal\/iTalentHome\/?$/i.test(location.pathname) ||
+              new URLSearchParams(location.search).get("xpuid") !== expectedUserId) return "";
+          return document.querySelector(".Header__User--rectangle .User__namearea .namearea__content > span")?.textContent.trim() || "";
+        }
+      }), 1000);
+      return frame?.result;
+    } catch {
+      return "";
+    }
+  }));
+  const name = names.find(value => value && value !== userId);
+  if (!name || name === cachedName) return cachedName;
+  await chrome.storage.local.set({ italentDisplayName: { userId, name } });
+  return name;
+}
+
+// 没有员工标记的登录方式，通过上次主动同步的会话认出用户。只保存摘要。
+async function italentSessionSignature(raw) {
+  const entries = Object.entries(raw).filter(([name, value]) =>
+    value && !/^(?:_?vid$|_?quark_s$|_ga(?:_|$)|_gid$)/i.test(name)
+  ).sort(([a], [b]) => a.localeCompare(b));
+  if (!entries.length) return "";
+  const bytes = new TextEncoder().encode(JSON.stringify(entries));
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export async function readItalentCredentials(cfg, sync = false) {
+  const cookies = await readItalentCookies();
+  let userId = cookies.userId;
+  let userText = userId === cfg.italent_user_id ? cfg.italent_user_text : "";
+  let signature = "";
+  if (!userId) {
+    // 已登录的门户和出勤页面会在 URL 中带上员工 ID。仅使用当前标签页的值。
+    const ids = new Set((await readItalentPages()).map(page => page.userId).filter(Boolean));
+    if (ids.size === 1) {
+      const [pageUserId] = ids;
+      return { ...cookies, userId: pageUserId, userText: pageUserId };
+    }
+    if (!cookies.hasCookie) return null;
+    if (!sync && !cfg.italent_session_signature) return null;
+    signature = await italentSessionSignature(cookies.raw);
+    if (!signature) return null;
+    if (cfg.italent_user_id && signature === cfg.italent_session_signature) {
+      userId = cfg.italent_user_id;
+      userText = cfg.italent_user_text;
+    } else if (sync) {
+      const identity = await detectItalentUser(cookies.cookieStr, false, AbortSignal.timeout(15000));
+      userId = identity?.userId;
+      userText = identity?.userText;
+    }
+  }
+  if (!userId) return null;
+  userText ||= userId;
+  if (cfg.italent_user_id !== userId || cfg.italent_user_text !== userText ||
+      (cfg.italent_session_signature || "") !== signature) {
+    await saveConfig({ italent_user_id: userId, italent_user_text: userText, italent_session_signature: signature });
+  }
+  return { ...cookies, userId, userText };
+}
+
 // 自动探测北森当前登录用户的 ID 和显示名
 // 策略：优先从 Cookie 中解析 key-<StaffId>；如果已存在则0毫秒返回
-export async function detectItalentUser(cookieStr = "", debug = false) {
+export async function detectItalentUser(cookieStr = "", debug = false, signal) {
   // 1. 优先直接从 Cookie 字符串中解析 key-<StaffId>（极速，0毫秒开销，与命令行一致）
   if (cookieStr) {
     const m = cookieStr.match(/(?:^|;\s*)key-(\d{6,12})=/);
@@ -167,14 +250,14 @@ export async function detectItalentUser(cookieStr = "", debug = false) {
     "Accept": "application/json, text/plain, */*",
     "X-Sourced-By": "ajax"
   };
-  if (cookieStr) headers["Cookie"] = cookieStr;
-
   for (const url of userApis) {
+    if (signal?.aborted) return null;
     try {
       if (debug) console.log(`  [Italent] 尝试探测用户: ${url}`);
       const resp = await fetch(url, {
         method: "GET",
         headers,
+        signal,
         credentials: "include"   // 扩展有 host_permissions，会自动带 cookie
       });
       if (!resp.ok) continue;
@@ -194,9 +277,10 @@ export async function detectItalentUser(cookieStr = "", debug = false) {
   }
 
   // 降级：fetch 北森首页 HTML，尝试从内嵌的 JS 全局变量中提取
+  if (signal?.aborted) return null;
   try {
     if (debug) console.log("  [Italent] 降级：解析首页 HTML");
-    const resp = await fetch("https://www.italent.cn/", { credentials: "include" });
+    const resp = await fetch("https://www.italent.cn/", { credentials: "include", signal });
     if (resp.ok) {
       const html = await resp.text();
       // 北森 SPA 通常在 HTML 中嵌入 window.__INITIAL_STATE__ 或类似变量
@@ -271,7 +355,7 @@ export function buildCookieStr(cfg) {
 }
 
 // 用 session_id 刷新 ones-lt token，返回新 token 或 null
-export async function tryRefreshToken(cfg) {
+export async function tryRefreshToken(cfg, signal = AbortSignal.timeout(8000)) {
   const refreshUrls = [
     "https://ones.reachauto.com/project/api/auth/token/refresh",
     "https://ones.reachauto.com/project/api/auth/sso/token",
@@ -288,11 +372,13 @@ export async function tryRefreshToken(cfg) {
   }
 
   for (const url of refreshUrls) {
+    if (signal.aborted) break;
     try {
-      const resp = await fetch(url, { method: "GET", headers, credentials: "include" });
+      const resp = await fetch(url, { method: "GET", headers, credentials: "include", signal });
       if (!resp.ok) continue;
       const data = await resp.json();
-      const newToken = (data.data || data)["ones-lt"] || data.access_token;
+      const payload = data.data || data;
+      const newToken = payload["ones-lt"] || payload.access_token || data.access_token;
       if (newToken) return newToken;
     } catch (e) {
       continue;
@@ -305,7 +391,7 @@ export async function tryRefreshToken(cfg) {
 
 // ONES API 请求：完全匹配 CLI 命令行模式 _request
 // 同时带上 Authorization, Ones-User-Id, Cookie, Origin, Referer Headers
-export async function request(cfg, method, url, body = null, debug = false) {
+export async function request(cfg, method, url, body = null, debug = false, signal) {
   const headers = {
     "Content-Type": "application/json;charset=UTF-8",
     "Origin": "https://ones.reachauto.com",
@@ -323,7 +409,7 @@ export async function request(cfg, method, url, body = null, debug = false) {
     headers["Cookie"] = cookieStr;
   }
 
-  const opts = { method, headers, credentials: "include" };
+  const opts = { method, headers, credentials: "include", signal };
   if (body) opts.body = JSON.stringify(body);
 
   if (debug) console.log(`  [${method}] ${url}`, body ? JSON.stringify(body).slice(0, 400) : "");
@@ -338,25 +424,26 @@ export async function request(cfg, method, url, body = null, debug = false) {
     }
     return { code: resp.status, data };
   } catch (e) {
+    if (signal?.aborted) throw new Error("ONES 请求超时");
     if (debug) console.log(`  [异常] ${e.message}`);
     return { code: 0, data: {} };
   }
 }
 
 // GraphQL 请求
-export async function gql(cfg, teamUuid, query, tag = "", debug = false) {
+export async function gql(cfg, teamUuid, query, tag = "", debug = false, signal) {
   let url = `${BASE_URL}${GRAPHQL_PATH.replace("{team}", teamUuid)}`;
   if (tag) url += `?t=${tag}`;
-  const { code, data } = await request(cfg, "POST", url, { query }, debug);
+  const { code, data } = await request(cfg, "POST", url, { query }, debug, signal);
   if (code === 200 && data && data.data !== undefined) return data.data;
   if (debug && code !== 200) console.log(`  [GraphQL 失败] code=${code}`);
   return null;
 }
 
 // OQL 请求
-export async function oql(cfg, teamUuid, query, debug = false) {
+export async function oql(cfg, teamUuid, query, debug = false, signal) {
   const url = `${OQL_BASE}/team/${teamUuid}/workitems/onesql`;
-  const { code, data } = await request(cfg, "POST", url, { query }, debug);
+  const { code, data } = await request(cfg, "POST", url, { query }, debug, signal);
   return { code, data };
 }
 
@@ -372,7 +459,7 @@ export async function fetchOnesUserName(cfg, debug = false) {
   // 策略1: 直接调用官方用户信息 API
   try {
     const url = "https://ones.reachauto.com/project/api/project/users/me";
-    const { code, data } = await request(cfg, "GET", url, null, debug);
+    const { code, data } = await request(cfg, "GET", url, null, debug, AbortSignal.timeout(5000));
     if (code === 200 && data) {
       const user = data.data || data.user || data;
       if (user && typeof user === "object") {
@@ -388,7 +475,8 @@ export async function fetchOnesUserName(cfg, debug = false) {
     try {
       const payload = cfg.auth_token.split(".")[1];
       const padded = payload + "=".repeat((4 - payload.length % 4) % 4);
-      const json = JSON.parse(atob(padded.replace(/-/g, "+").replace(/_/g, "/")));
+      const bytes = Uint8Array.from(atob(padded.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+      const json = JSON.parse(new TextDecoder().decode(bytes));
       const name = json.name || json.nickname || json.realName || json.displayName
                 || json.user_name || json.userName || json.fullname || json.fullName || "";
       const email = json.email || json.mail || "";
@@ -401,7 +489,8 @@ export async function fetchOnesUserName(cfg, debug = false) {
     const resp = await fetch("https://ones.reachauto.com/project/", {
       method: "GET",
       credentials: "include",
-      redirect: "follow"
+      redirect: "follow",
+      signal: AbortSignal.timeout(5000)
     });
     if (resp.ok) {
       const html = await resp.text();
@@ -423,14 +512,14 @@ export async function fetchOnesUserName(cfg, debug = false) {
 }
 
 // GraphQL 补全任务的 issue_type
-async function fetchIssueTypes(cfg, teamUuid, tasks, debug = false) {
+export async function fetchIssueTypes(cfg, teamUuid, tasks, debug = false) {
   if (!tasks.length) return;
-  const uuidSet = new Set(tasks.filter(t => t.uuid).map(t => t.uuid));
   const uuidMap = new Map(tasks.map(t => [t.uuid, t]));
-  const q = `{ tasks(filter:{assign:{uuid_in:["${cfg.user_id}"]}},limit:200){ uuid alternativeIssueType { name } } }`;
-  const gdata = await gql(cfg, teamUuid, q, "", debug);
-  for (const t of (gdata && gdata.tasks) || []) {
-    if (uuidSet.has(t.uuid)) {
+  const q = `{ tasks(filter:{uuid_in:${JSON.stringify([...uuidMap.keys()])}},limit:200){ uuid alternativeIssueType { name } } }`;
+  const gdata = await gql(cfg, teamUuid, q, "", debug, AbortSignal.timeout(8000));
+  if (!Array.isArray(gdata?.tasks)) throw new Error("未能读取任务类型");
+  for (const t of gdata.tasks) {
+    if (uuidMap.has(t.uuid)) {
       uuidMap.get(t.uuid)._issue_type = (t.alternativeIssueType || {}).name || "";
     }
   }
@@ -450,7 +539,8 @@ export async function fetchTasks(cfg, teamUuid, debug = false) {
     "order by field009 desc " +
     "limit 0, 200"
   );
-  const { code, data } = await oql(cfg, teamUuid, oqlQuery, debug);
+  const signal = AbortSignal.timeout(15000);
+  const { code, data } = await oql(cfg, teamUuid, oqlQuery, debug, signal);
 
   if (code === 200 && Array.isArray(data.data)) {
     const tasks = [];
@@ -486,7 +576,6 @@ export async function fetchTasks(cfg, teamUuid, debug = false) {
         _issue_type: ""
       });
     }
-    await fetchIssueTypes(cfg, teamUuid, tasks, debug);
     return { tasks, code: 200, reason: "" };
   }
 
@@ -504,7 +593,7 @@ export async function fetchTasks(cfg, teamUuid, debug = false) {
   // fallback: GraphQL
   if (debug) console.log(`  OQL 失败(${code})，降级到 GraphQL...`);
   const q = `{ tasks(filter:{assign:{uuid_in:["${cfg.user_id}"]}}, limit:50) { uuid summary project { uuid name } } }`;
-  const gdata = await gql(cfg, teamUuid, q, "", debug);
+  const gdata = await gql(cfg, teamUuid, q, "", debug, signal);
   if (gdata && gdata.tasks) {
     const tasks = gdata.tasks.map(t => {
       const pname = (t.project || {}).name || "";
@@ -553,12 +642,16 @@ export async function fetchTasksByUuids(cfg, teamUuid, uuids, debug = false) {
 export async function fetchFilledHours(cfg, teamUuid, year, month, debug = false) {
   const uid = cfg.user_id || "";
   const q = `{ manhours(filter:{ owner:{uuid_in:["${uid}"]} } orderBy:{ startTime:DESC } limit:500) { uuid startTime hours type task { uuid } } }`;
-  const data = await gql(cfg, teamUuid, q, "", debug);
-  if (data === null) return null;
+  const url = `${BASE_URL}${GRAPHQL_PATH.replace("{team}", teamUuid)}`;
+  const { code, data } = await request(cfg, "POST", url, { query: q }, debug, AbortSignal.timeout(15000));
+  if (code !== 200) throw new Error(code ? `HTTP ${code}` : "无法连接 ONES");
+  if (data?.errors?.length || !Array.isArray(data?.data?.manhours)) {
+    throw new Error(data?.errors?.[0]?.message || "ONES 未返回已填工时");
+  }
 
   const byDate = {};
   const byTask = {};
-  for (const mh of data.manhours || []) {
+  for (const mh of data.data.manhours) {
     if (mh.type !== "recorded") continue;
     const ts = mh.startTime || 0;
     if (!ts) continue;
@@ -737,26 +830,61 @@ function extractPageList(data) {
   return null;
 }
 
-// 获取北森考勤数据
-// Cookie 通过 credentials: "include" 让浏览器自动带，不依赖 chrome.cookies API
-// 所有字段（quark_s/vid/userId）均自动从浏览器探测，无需用户手动配置
-export async function fetchItalentAttendance(cfg, year, month, debug = false) {
-  let cookieStr = "";
-  let quarkS = "";
-  let vid = cfg.italent_vid || "";
-  // 尝试读取 cookie（仅用于探测 userId 和提取 quark_s/vid）
-  try {
-    const italentCookies = await readItalentCookies();
-    cookieStr = italentCookies.cookieStr;
-    if (!quarkS && italentCookies.quark_s) quarkS = italentCookies.quark_s;
-    if (!vid && italentCookies.vid) vid = italentCookies.vid;
-  } catch (e) {
-    if (debug) console.log("  [Italent] 读取 Cookie 失败（将继续用 credentials:include 发请求）:", e.message);
+function attendanceResult(status, text, url, finalUrl = "") {
+  const responseUrl = finalUrl ? new URL(finalUrl) : url;
+  if (status === 401 || status === 403 || responseUrl.origin !== url.origin ||
+      /\/(?:login|signin|sso)(?:\/|$)/i.test(responseUrl.pathname)) {
+    return { data: null, needsLogin: true, reason: "北森考勤会话不可用，请打开北森「我的出勤」后重试" };
   }
+  if (status < 200 || status >= 300) return { data: null, reason: `北森 API HTTP ${status}` };
 
-  if (!cookieStr) {
-    return { data: null, reason: "未找到 italent.cn Cookie，请先在浏览器登录 cloud.italent.cn" };
+  let data;
+  try { data = JSON.parse(text); } catch {
+    return { data: null, needsLogin: true, reason: "北森未返回考勤数据，请打开北森「我的出勤」后重试" };
   }
+  const code = data?.code;
+  if (data?.success === false || (code && ![200, "200", "0"].includes(code))) {
+    const needsLogin = [401, 403, "401", "403"].includes(code);
+    return { data: null, needsLogin, reason: `北森提示: ${data.message || code || "考勤查询失败"}` };
+  }
+  if (!Array.isArray(data?.biz_data) && !extractPageList(data)) {
+    return { data: null, reason: "北森返回的数据不含考勤记录列表" };
+  }
+  return { data, reason: "ok" };
+}
+
+async function fetchFromItalentAttendancePage(url, headers, body, userId) {
+  if (url.origin !== ITALENT_CLOUD || url.pathname !== "/api/v2/UI/TableList") return null;
+  const pages = (await readItalentPages()).filter(page => page.attendance);
+  const page = pages.find(page => page.userId === userId) || pages.find(page => !page.userId);
+  if (!page || !chrome.scripting) return null;
+  try {
+    const results = await withTimeout(chrome.scripting.executeScript({
+      target: { tabId: page.tabId, allFrames: true },
+      args: [url.href, headers, body],
+      func: async (requestUrl, requestHeaders, requestBody) => {
+        if (location.origin !== "https://cloud.italent.cn" || !/^\/attendance(?:\/|$)/i.test(location.pathname)) return null;
+        const response = await fetch(requestUrl, {
+          method: "POST", headers: requestHeaders, body: requestBody,
+          credentials: "include", signal: AbortSignal.timeout(8000)
+        });
+        return { status: response.status, text: await response.text(), url: response.url };
+      }
+    }), 8500);
+    const response = results.find(frame => frame.result)?.result;
+    return response ? attendanceResult(response.status, response.text, url, response.url) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchItalentAttendance(cfg, year, month, debug = false, sync = false) {
+  const credentials = await readItalentCredentials(cfg, sync);
+  if (!credentials) {
+    return { data: null, skipped: true, reason: "未同步北森凭据，已跳过考勤" };
+  }
+  const { quark_s: quarkS, userId, userText } = credentials;
+  const vid = cfg.italent_vid || credentials.vid;
 
   const url = cfg.italent_api_url ||
     "https://cloud.italent.cn/api/v2/UI/TableList" +
@@ -766,42 +894,25 @@ export async function fetchItalentAttendance(cfg, year, month, debug = false) {
     "&frontendVersion=2025121900" +
     "&shadow_context=%7BappModel%3A%22italent%22%2Cuppid%3A%221%22%7D&_qsrcapp=attendance";
 
-  const fullUrl = quarkS ? `${url}&quark_s=${quarkS}` : url;
+  const fullUrl = new URL(url);
+  if (fullUrl.protocol !== "https:" || !/(^|\.)italent\.cn$/.test(fullUrl.hostname)) {
+    return { data: null, reason: "北森考勤接口地址无效" };
+  }
+  if (quarkS && !fullUrl.searchParams.has("quark_s")) fullUrl.searchParams.set("quark_s", quarkS);
 
   const lastDay = new Date(year, month, 0).getDate();
   const dateRange = `${year}/${String(month).padStart(2, "0")}/01-${year}/${String(month).padStart(2, "0")}/${String(lastDay).padStart(2, "0")}`;
 
-  // userId 必须使用北森专用的 italent_user_id，绝不能错用 ONES 的 user_id (UUID)
-  let userId = cfg.italent_user_id || "";
-  let userText = cfg.italent_user_text || "";
-  if (!userId) {
-    if (italentCookies && italentCookies.userId) {
-      userId = italentCookies.userId;
-      userText = userId;
-      await saveConfig({ italent_user_id: userId, italent_user_text: userText });
-    } else {
-      try {
-        const detected = await detectItalentUser(cookieStr, debug);
-        if (detected) {
-          userId = detected.userId;
-          userText = detected.userText || userId;
-          await saveConfig({ italent_user_id: userId, italent_user_text: userText });
-        }
-      } catch (e) {}
-    }
-  }
+  const signal = AbortSignal.timeout(15000);
+  const timeoutReason = "北森考勤请求超时";
 
   const headers = {
     "Accept": "application/json, application/xml, text/play, text/html, */*",
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     "Content-Type": "application/json; charset=utf-8",
-    "Origin": "https://www.italent.cn",
-    "Referer": "https://www.italent.cn/",
     "X-Sourced-By": "ajax"
   };
   if (vid) headers["vid"] = vid;
-  // 显式注入 Cookie Header，防止跨域 fetch 隐式带 cookie 遗失
-  if (cookieStr) headers["Cookie"] = cookieStr;
 
   const searchItems = [];
   if (userId) {
@@ -863,36 +974,28 @@ export async function fetchItalentAttendance(cfg, year, month, debug = false) {
     }
   };
 
-  if (debug) console.log(`  [Italent] 请求北森接口: ${fullUrl.slice(0, 100)}...`);
+  const requestBody = JSON.stringify(body);
+  if (debug) console.log(`  [Italent] 请求北森接口: ${fullUrl.pathname}`);
+  let result;
   try {
-    const resp = await fetch(fullUrl, {
+    const resp = await fetch(fullUrl.href, {
       method: "POST",
       headers,
-      body: JSON.stringify(body),
+      body: requestBody,
+      signal,
       credentials: "include"
     });
-    const text = await resp.text();
-    if (!resp.ok) {
-      return { data: null, reason: `北森 API HTTP ${resp.status}` };
-    }
-    let json = null;
-    try { json = JSON.parse(text); } catch (e) {}
-    if (!json) {
-      return { data: null, reason: "北森返回非 JSON 响应" };
-    }
-    if (json.code && json.code !== 200 && json.code !== "200" && json.code !== 0) {
-      return { data: null, reason: `北森提示: ${json.message || json.code}` };
-    }
-    return { data: json, reason: "ok" };
+    result = attendanceResult(resp.status, await resp.text(), fullUrl, resp.redirected ? resp.url : "");
   } catch (e) {
-    return { data: null, reason: `网络请求失败: ${e.message}` };
+    result = { data: null, needsLogin: !signal.aborted, reason: signal.aborted ? timeoutReason : `网络请求失败: ${e.message}` };
   }
+  if (!result.needsLogin) return result;
+  return await fetchFromItalentAttendancePage(fullUrl, headers, requestBody, userId) || result;
 }
 
 // 解析北森考勤数据，返回 {dateStr: overtimeHours}
 export function parseItalentAttendance(data, year, month, debug = false, cfg = null) {
-  let records = (data && data.biz_data) || null;
-  if (!records && data) records = extractPageList(data);
+  const records = Array.isArray(data?.biz_data) ? data.biz_data : extractPageList(data);
   if (!records) {
     if (debug) console.log("  [Italent] 未找到数据列表");
     return {};

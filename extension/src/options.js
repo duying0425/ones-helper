@@ -41,7 +41,7 @@ async function checkOnes() {
     const auth = await checkAuth();
     if (auth.ok) {
       onesStatusDot.classList.add("ok");
-      const userShort = auth.userName || auth.userId || "";
+      const userShort = auth.userName || (auth.userId ? `ID: ${auth.userId}` : "");
       onesStatusText.textContent = `${t("popupLoggedIn", "ONES：已登录")}${userShort ? " · " + userShort : ""}`;
 
       const cfg = await loadConfig();
@@ -66,14 +66,14 @@ async function checkOnes() {
 }
 
 // 检测北森登录状态
-async function checkItalent() {
+async function checkItalent(sync = false) {
   italentStatusText.textContent = t("optionsItalentChecking", "北森考勤：检测中...");
   italentStatusDot.className = "status-dot";
   if (italentLoginTip) italentLoginTip.style.display = "none";
   btnRecheckItalent.disabled = true;
 
   try {
-    const status = await checkItalentStatus(false);
+    const status = await checkItalentStatus(sync);
     if (status.ok) {
       italentStatusDot.classList.add("ok");
       const userShort = status.userText || status.userId || "";
@@ -85,7 +85,7 @@ async function checkItalent() {
       ].join("\n");
       italentStatusText.setAttribute("title", tooltip);
     } else {
-      italentStatusDot.classList.add("err");
+      if (!status.skipped) italentStatusDot.classList.add("err");
       italentStatusText.textContent = status.reason || t("optionsItalentNotLoggedIn", "北森考勤：未登录（可选）");
       italentStatusText.removeAttribute("title");
       if (italentLoginTip) italentLoginTip.style.display = "block";
@@ -101,7 +101,7 @@ async function checkItalent() {
 }
 
 btnRecheckOnes.addEventListener("click", checkOnes);
-btnRecheckItalent.addEventListener("click", checkItalent);
+btnRecheckItalent.addEventListener("click", () => checkItalent(true));
 
 // 页面加载后自动检测
 checkOnes();
@@ -281,6 +281,7 @@ btnExport.addEventListener("click", async () => {
   // 导出时移除浏览器自动维护的 auth_token（对应原 config.example.json 的做法）
   const exportCfg = { ...cfg };
   delete exportCfg.auth_token;
+  delete exportCfg.italent_session_signature;
   const blob = new Blob([JSON.stringify(exportCfg, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");

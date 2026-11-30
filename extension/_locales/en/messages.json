@@ -47,10 +47,20 @@
     "message": "Options",
     "description": "Button to open options page"
   },
-  "popupBtnSyncOnes": {
-    "message": "Sync Auth",
-    "description": "Button to sync token from active tab"
+  "popupBtnConnectOnes": {
+    "message": "Connect ONES",
+    "description": "Reuse an ONES session or open sign-in"
   },
+  "popupConnecting": { "message": "Connecting…" },
+  "popupConnectingStatus": { "message": "Syncing your ONES sign-in…" },
+  "popupAwaitingLogin": { "message": "Finish signing in on the ONES page that just opened." },
+  "popupConnectFailed": { "message": "Connection failed. Retry or select Visit ONES below to sign in." },
+  "dashboardAttendanceSkipped": {
+    "message": "Skipped",
+    "description": "Attendance skipped without credentials"
+  },
+  "dashboardOpenItalent": { "message": "Open Beisen" },
+  "dashboardRetryAttendance": { "message": "Retry attendance" },
   "popupBtnLogin": {
     "message": "Login",
     "description": "Login button in popup status row"
@@ -72,11 +82,11 @@
     "description": "Popup italent status: checking"
   },
   "popupItalentLoggedIn": {
-    "message": "Beisen: Logged in",
+    "message": "Beisen: Credentials synced",
     "description": "Popup italent status: logged in"
   },
   "popupItalentNotLoggedIn": {
-    "message": "Beisen: Not logged in (optional)",
+    "message": "Beisen: Not synced (optional)",
     "description": "Popup italent status: not logged in"
   },
   "optionsItalentSubtitle": {
@@ -92,11 +102,11 @@
     "description": "Options italent: recheck button"
   },
   "optionsItalentOk": {
-    "message": "Beisen: Logged in",
+    "message": "Beisen: Credentials synced",
     "description": "Options italent: ok"
   },
   "optionsItalentNotLoggedIn": {
-    "message": "Beisen: Not logged in (optional)",
+    "message": "Beisen: Not synced (optional)",
     "description": "Options italent: not logged in"
   },
   "optionsItalentCheckFailed": {
@@ -272,8 +282,8 @@
     "description": "Gap: full"
   },
   "dashboardOvertimeDisabled": {
-    "message": "Disabled",
-    "description": "Overtime: disabled"
+    "message": "Unavailable",
+    "description": "Attendance data unavailable"
   },
   "dashboardLoading": {
     "message": "Loading data...",

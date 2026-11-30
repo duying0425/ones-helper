@@ -47,10 +47,20 @@
     "message": "配置选项",
     "description": "Button to open options page"
   },
-  "popupBtnSyncOnes": {
-    "message": "同步凭证",
-    "description": "Button to sync token from active tab"
+  "popupBtnConnectOnes": {
+    "message": "连接 ONES",
+    "description": "Reuse an ONES session or open sign-in"
   },
+  "popupConnecting": { "message": "连接中…" },
+  "popupConnectingStatus": { "message": "正在同步 ONES 登录凭据…" },
+  "popupAwaitingLogin": { "message": "请在已打开的 ONES 页面完成登录。" },
+  "popupConnectFailed": { "message": "连接失败。可重试，或点下方「访问 ONES」登录。" },
+  "dashboardAttendanceSkipped": {
+    "message": "已跳过",
+    "description": "Attendance skipped without credentials"
+  },
+  "dashboardOpenItalent": { "message": "打开北森" },
+  "dashboardRetryAttendance": { "message": "重试考勤" },
   "popupBtnLogin": {
     "message": "登录",
     "description": "Login button in popup status row"
@@ -72,11 +82,11 @@
     "description": "Popup italent status: checking"
   },
   "popupItalentLoggedIn": {
-    "message": "北森考勤：已登录",
+    "message": "北森考勤：凭据已同步",
     "description": "Popup italent status: logged in"
   },
   "popupItalentNotLoggedIn": {
-    "message": "北森考勤：未登录（可选）",
+    "message": "北森考勤：未同步（可选）",
     "description": "Popup italent status: not logged in"
   },
   "optionsItalentSubtitle": {
@@ -92,11 +102,11 @@
     "description": "Options italent: recheck button"
   },
   "optionsItalentOk": {
-    "message": "北森考勤：已登录",
+    "message": "北森考勤：凭据已同步",
     "description": "Options italent: ok"
   },
   "optionsItalentNotLoggedIn": {
-    "message": "北森考勤：未登录（可选）",
+    "message": "北森考勤：未同步（可选）",
     "description": "Options italent: not logged in"
   },
   "optionsItalentCheckFailed": {
@@ -272,8 +282,8 @@
     "description": "Gap: full"
   },
   "dashboardOvertimeDisabled": {
-    "message": "未启用",
-    "description": "Overtime: disabled"
+    "message": "未获取",
+    "description": "Attendance data unavailable"
   },
   "dashboardLoading": {
     "message": "正在加载数据...",
