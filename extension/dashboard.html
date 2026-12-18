@@ -108,6 +108,23 @@
       max-height: 360px; overflow: auto;
     }
     .transition-candidates .table th, .transition-candidates .table td { font-size: 12px; padding: 6px 8px; }
+    .task-table .col-check,
+    .transition-candidates .col-check {
+      width: 38px; text-align: center;
+    }
+    .transition-checkbox {
+      width: 15px; height: 15px; cursor: pointer; accent-color: var(--color-primary);
+      vertical-align: middle;
+    }
+    .table tbody tr.row-unselected {
+      opacity: 0.55;
+    }
+    .transition-actions {
+      display: flex; align-items: center; gap: 10px; margin: 8px 0 14px;
+    }
+    .transition-select-hint {
+      font-size: 12px; color: var(--color-text-secondary);
+    }
 
     /* 提交日志 */
     .submit-log {

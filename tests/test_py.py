@@ -134,6 +134,115 @@ class TestWorkflow(unittest.TestCase):
         self.assertEqual(task["_remaining"], 0.0)
         self.assertTrue(ot._eligible_for_update(task, today.year, today.month))
 
+    def test_parse_task_selection(self):
+        # 默认行为与全选/跳过关键字
+        self.assertEqual(ot._parse_task_selection("", 3, default_all=True), [0, 1, 2])
+        self.assertEqual(ot._parse_task_selection("", 3, default_all=False), [])
+        self.assertEqual(ot._parse_task_selection("y", 3, default_all=False), [0, 1, 2])
+        self.assertEqual(ot._parse_task_selection("all", 3, default_all=False), [0, 1, 2])
+        self.assertEqual(ot._parse_task_selection("n", 3, default_all=True), [])
+        self.assertEqual(ot._parse_task_selection("0", 3, default_all=True), [])
+
+        # 正向编号与区间（含中文逗号、空格、去重排序）
+        self.assertEqual(ot._parse_task_selection("1,3", 4), [0, 2])
+        self.assertEqual(ot._parse_task_selection("3，1 3", 4), [0, 2])
+        self.assertEqual(ot._parse_task_selection("1-3", 4), [0, 1, 2])
+        self.assertEqual(ot._parse_task_selection("2~4", 4), [1, 2, 3])
+        self.assertEqual(ot._parse_task_selection("1,3-4", 4), [0, 2, 3])
+
+        # 排除模式与混合模式
+        self.assertEqual(ot._parse_task_selection("-2", 4), [0, 2, 3])
+        self.assertEqual(ot._parse_task_selection("-2,-4", 4), [0, 2])
+        self.assertEqual(ot._parse_task_selection("-2,4", 4), [0, 2])
+        self.assertEqual(ot._parse_task_selection("-2-3", 4), [0, 3])
+        self.assertEqual(ot._parse_task_selection("!1", 3), [1, 2])
+        self.assertEqual(ot._parse_task_selection("-1-3", 3), [])
+        self.assertEqual(ot._parse_task_selection("1-4,-2", 5), [0, 2, 3])
+        self.assertEqual(ot._parse_task_selection("all -2", 3), [0, 2])
+
+        # 无效或越界输入
+        self.assertIsNone(ot._parse_task_selection("5", 3))
+        self.assertIsNone(ot._parse_task_selection("0,1", 3))
+        self.assertIsNone(ot._parse_task_selection("3-1", 3))
+        self.assertIsNone(ot._parse_task_selection("abc", 3))
+        self.assertIsNone(ot._parse_task_selection("-", 3))
+        self.assertIsNone(ot._parse_task_selection("-9", 3))
+
+    def test_batch_status_update_selection(self):
+        from unittest.mock import patch
+
+        def make_tasks():
+            return [
+                {"uuid": "t1", "summary": "Task 1", "_proj": "P", "_category": "in_progress",
+                 "_status_name": "进行中", "_issue_type": "工作任务", "_actual": 8.0, "_estimated": 8.0},
+                {"uuid": "t2", "summary": "Task 2", "_proj": "P", "_category": "in_progress",
+                 "_status_name": "进行中", "_issue_type": "工作任务", "_actual": 8.0, "_estimated": 8.0},
+                {"uuid": "t3", "summary": "Task 3", "_proj": "P", "_category": "in_progress",
+                 "_status_name": "进行中", "_issue_type": "任务", "_actual": 8.0, "_estimated": 8.0},
+            ]
+
+        def fake_transitions(_cfg, _team, _uuid, debug=False):
+            return [
+                {"uuid": "tr_review", "name": "完成审核中"},
+                {"uuid": "tr_done", "name": "完成任务"},
+            ]
+
+        # 1. 无效输入后选择 1,3：仅流转 t1 与 t3，t2 保持原状，且 t3 的 category 变为 done
+        tasks = make_tasks()
+        called = []
+
+        def fake_exec(_cfg, _team, task_uuid, tr_uuid, comment="", debug=False):
+            called.append((task_uuid, tr_uuid))
+            return True, ""
+
+        with patch("builtins.input", side_effect=["99", "1,3"]), \
+             patch.object(ot, "_fetch_transitions", side_effect=fake_transitions), \
+             patch.object(ot, "_execute_transition", side_effect=fake_exec):
+            updated = ot.batch_status_update({}, "team", tasks, "in_progress", "in_progress")
+
+        self.assertEqual([t["uuid"] for t in updated], ["t1", "t3"])
+        self.assertEqual(called, [("t1", "tr_review"), ("t3", "tr_done")])
+        self.assertEqual(tasks[0]["_status_name"], "完成审核中")
+        self.assertEqual(tasks[1]["_status_name"], "进行中")
+        self.assertEqual(tasks[2]["_status_name"], "已完成")
+        self.assertEqual(tasks[2]["_category"], "done")
+
+        # 2. 直接回车（default_yes=True）默认流转全部
+        tasks = make_tasks()
+        called = []
+        with patch("builtins.input", return_value=""), \
+             patch.object(ot, "_fetch_transitions", side_effect=fake_transitions), \
+             patch.object(ot, "_execute_transition", side_effect=fake_exec):
+            updated = ot.batch_status_update({}, "team", tasks, "in_progress", "in_progress", default_yes=True)
+        self.assertEqual([t["uuid"] for t in updated], ["t1", "t2", "t3"])
+
+        # 3. 排除语法 -2：流转 t1 和 t3
+        tasks = make_tasks()
+        called = []
+        with patch("builtins.input", return_value="-2"), \
+             patch.object(ot, "_fetch_transitions", side_effect=fake_transitions), \
+             patch.object(ot, "_execute_transition", side_effect=fake_exec):
+            updated = ot.batch_status_update({}, "team", tasks, "in_progress", "in_progress")
+        self.assertEqual([t["uuid"] for t in updated], ["t1", "t3"])
+
+        # 4. default_yes=False 直接回车跳过，指定编号则只流转对应任务
+        tasks = make_tasks()
+        called = []
+        with patch("builtins.input", return_value=""), \
+             patch.object(ot, "_fetch_transitions", side_effect=fake_transitions), \
+             patch.object(ot, "_execute_transition", side_effect=fake_exec):
+            updated = ot.batch_status_update({}, "team", tasks, "in_progress", "in_progress", default_yes=False)
+        self.assertEqual(updated, [])
+        self.assertEqual(called, [])
+
+        tasks = make_tasks()
+        called = []
+        with patch("builtins.input", return_value="2"), \
+             patch.object(ot, "_fetch_transitions", side_effect=fake_transitions), \
+             patch.object(ot, "_execute_transition", side_effect=fake_exec):
+            updated = ot.batch_status_update({}, "team", tasks, "in_progress", "in_progress", default_yes=False)
+        self.assertEqual([t["uuid"] for t in updated], ["t2"])
+
 
 class TestAttendance(unittest.TestCase):
     def test_parse_italent_attendance(self):

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """ONES 工时自动填写工具（无需第三方依赖）"""
 
-__version__ = "1.1.5"
+__version__ = "1.1.10"
 
 import sys, io
 if sys.stdout.encoding and sys.stdout.encoding.upper() not in ("UTF-8", "UTF8"):
@@ -1334,6 +1334,7 @@ def _execute_transition(cfg, team_uuid, task_uuid, transition_uuid, comment="", 
     if code in (200, 204):
         errs = data.get("errors") if isinstance(data, dict) else None
         if not errs:
+            _TRANSITIONS_CACHE.pop(task_uuid, None)
             return True, ""
         return False, str((errs[0] or {}).get("message", errs[0]))[:80]
     reason = ""
@@ -1344,10 +1345,87 @@ def _execute_transition(cfg, team_uuid, task_uuid, transition_uuid, comment="", 
     return False, str(reason)[:80]
 
 
+_STATUS_TO_CAT = {
+    "未开始": "to_do",
+    "进行中": "in_progress",
+    "完成审核中": "in_progress",
+    "已完成": "done",
+}
+
+
+def _parse_task_selection(raw, total, default_all=True):
+    """
+    解析任务编号选择，返回升序去重的 0-based 索引列表；输入无效或越界返回 None。
+
+    支持：
+      - 空输入（直接回车）：default_all=True 返回全部，否则返回 []
+      - y / yes / a / all / *：全部
+      - n / no / 0 / none：跳过（返回 []）
+      - 正向选择：1,3 / 1 3 / 1-3 / 1,3~5（支持中英文逗号、空格、分号）
+      - 排除选择：-2 / -2,-4 / -2,4 / -2-4 / !2（从全部中排除）
+      - 混合选择：1-5,-3 / all -2（先纳入再排除）
+    """
+    if total <= 0:
+        return []
+    text = (raw or "").strip()
+    if not text:
+        return list(range(total)) if default_all else []
+
+    low = text.lower()
+    if low in ("y", "yes", "a", "all", "*"):
+        return list(range(total))
+    if low in ("n", "no", "0", "none"):
+        return []
+
+    tokens = [tok for tok in re.split(r"[,，;；\s]+", text) if tok]
+    if not tokens:
+        return list(range(total)) if default_all else []
+
+    def _parse_span(body):
+        if body.lower() in ("all", "a", "*"):
+            return set(range(total))
+        m_num = re.fullmatch(r"\d+", body)
+        if m_num:
+            idx = int(body)
+            if 1 <= idx <= total:
+                return {idx - 1}
+            return None
+        m_rng = re.fullmatch(r"(\d+)[-~](\d+)", body)
+        if m_rng:
+            start, end = int(m_rng.group(1)), int(m_rng.group(2))
+            if 1 <= start <= end <= total:
+                return set(range(start - 1, end))
+            return None
+        return None
+
+    exclude_mode = tokens[0][0] in ("-", "!", "^")
+    includes = set()
+    excludes = set()
+
+    for tok in tokens:
+        is_neg = tok[0] in ("-", "!", "^")
+        body = tok[1:] if is_neg else tok
+        if not body:
+            return None
+        span = _parse_span(body)
+        if span is None:
+            return None
+        if exclude_mode or is_neg:
+            excludes |= span
+        else:
+            includes |= span
+
+    if exclude_mode:
+        chosen = set(range(total)) - excludes
+    else:
+        chosen = includes - excludes
+    return sorted(chosen)
+
+
 def batch_status_update(cfg, team_uuid, tasks, from_category, to_category,
                         prompt_label="", default_yes=True, debug=False):
     """
-    批量询问并更新一组任务的状态（通过 v2/transitions REST API）。
+    批量展示候选任务，支持按编号选择或排除任务后更新状态（通过 v2/transitions REST API）。
     每个任务根据其工作项类型和当前状态名，从 workflow 配置中找到对应的流转按钮。
     返回实际更新的任务列表。
     """
@@ -1362,10 +1440,10 @@ def batch_status_update(cfg, team_uuid, tasks, from_category, to_category,
     label = prompt_label or f"{_cn(from_category, from_category)} → {_cn(to_category, to_category)}"
     print(f"\n有 {len(targets)} 个任务可更新状态（{label}）：")
     PW, NW = 16, 22
-    print(f"  {_ljust('项目',PW)}  {_ljust('任务',NW)}  {_ljust('状态',10)}  {_ljust('类型',8)}  "
+    print(f"  {'#':>4}  {_ljust('项目',PW)}  {_ljust('任务',NW)}  {_ljust('状态',10)}  {_ljust('类型',8)}  "
           f"{_rjust('计划开始',10)}  {_rjust('计划结束',10)}  {_rjust('已填/预估',10)}")
-    print(f"  {'─'*PW}  {'─'*NW}  {'─'*10}  {'─'*8}  {'─'*10}  {'─'*10}  {'─'*10}")
-    for t in targets:
+    print(f"  {'─'*4}  {'─'*PW}  {'─'*NW}  {'─'*10}  {'─'*8}  {'─'*10}  {'─'*10}  {'─'*10}")
+    for idx, t in enumerate(targets, 1):
         pname  = _truncate(t.get("_proj") or "", PW)
         tname  = _truncate(t.get("summary") or "", NW)
         sname  = _truncate(t.get("_status_name") or "", 10)
@@ -1377,21 +1455,33 @@ def batch_status_update(cfg, team_uuid, tasks, from_category, to_category,
         hours  = f"{actual:.0f}h/{est:.0f}h" if est > 0 else f"{actual:.0f}h/-"
         step   = _find_step(cfg, t)
         arrow  = f"→ {step['to_status']}" if step else ""
-        print(f"  {_ljust(pname,PW)}  {_ljust(tname,NW)}  {_ljust(sname,10)}  {_ljust(itype,8)}  "
+        print(f"  [{idx:2d}]  {_ljust(pname,PW)}  {_ljust(tname,NW)}  {_ljust(sname,10)}  {_ljust(itype,8)}  "
               f"{_rjust(ps,10)}  {_rjust(pe,10)}  {_rjust(hours,10)}  {arrow}")
 
-    if default_yes:
-        raw = input("确认更新？[Y/n]: ").strip().lower()
-        skip = raw in ("n", "no")
+    if len(targets) == 1:
+        prompt = "确认更新？[Y/n]: " if default_yes else "确认更新？[y/N]: "
+    elif default_yes:
+        prompt = "选择任务 [回车=全部 / 编号如 1,3 / 排除如 -2 / n=跳过]: "
     else:
-        raw = input("确认更新？[y/N]: ").strip().lower()
-        skip = raw not in ("y", "yes")
-    if skip:
+        prompt = "选择任务 [回车=跳过 / y=全部 / 编号如 1,3 / 排除如 -2]: "
+
+    while True:
+        raw = input(prompt)
+        selected_indices = _parse_task_selection(raw, len(targets), default_all=default_yes)
+        if selected_indices is not None:
+            break
+        print(f"  输入无效，请输入 1~{len(targets)} 的编号（如 1,3 / 1-3 / -2），y 全部，n 跳过")
+
+    if not selected_indices:
         print("  跳过状态更新")
         return []
 
+    selected_targets = [targets[i] for i in selected_indices]
+    if len(selected_targets) < len(targets):
+        print(f"  已选 {len(selected_targets)}/{len(targets)} 个任务，开始更新...")
+
     updated = []
-    for t in targets:
+    for t in selected_targets:
         step = _find_step(cfg, t)
         if not step:
             continue
@@ -1409,7 +1499,7 @@ def batch_status_update(cfg, team_uuid, tasks, from_category, to_category,
         tail = f"  ({reason})" if reason else ""
         print(f"  {mark} {_fmt_task(t)}  → {step['to_status']}{tail}")
         if ok:
-            t["_category"]    = to_category
+            t["_category"]    = _STATUS_TO_CAT.get(step["to_status"], to_category)
             t["_status_name"] = step["to_status"]
             updated.append(t)
     return updated

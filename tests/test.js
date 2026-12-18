@@ -580,6 +580,10 @@ async function runTests() {
     { uuid: "s3", summary: "已完成任务", _status_name: "已完成", _category: "done", _issue_type: "任务", _plan_end: todayIso, _estimated: 8, _actual: 8 },
     { uuid: "s4", summary: "完成审核中", _status_name: "完成审核中", _category: "in_progress", _issue_type: "工作任务", _plan_end: todayIso, _estimated: 8, _actual: 8 },
   ];
+  const stage1List = engineSandbox.filterStage1Candidates({}, sampleTasks);
+  assertEqual(stage1List.length, 1, "阶段1候选应仅匹配'未开始'任务");
+  assertEqual(stage1List[0].uuid, "s2", "阶段1候选应为 s2");
+
   const stage2List = await engineSandbox.filterStage2CandidatesAsync({}, sampleTasks, curYear, curMonth, {});
   assertEqual(stage2List.length, 1, "阶段2候选应仅匹配'进行中'且工时达标的任务");
   assertEqual(stage2List[0].uuid, "s1", "阶段2候选应为 s1");

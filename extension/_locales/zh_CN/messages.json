@@ -349,6 +349,10 @@
     "message": "流转完成：成功",
     "description": "Transition done prefix"
   },
+  "dashboardNoTaskSelected": {
+    "message": "请先勾选至少一个任务",
+    "description": "Toast when no transition task is selected"
+  },
   "dashboardAllDone": {
     "message": "全部流程已完成",
     "description": "All done"

@@ -3,7 +3,7 @@
 import {
   initMonth, buildCfg, fetchAttendanceData, fetchFilled, fetchTaskList,
   calcDefaultHours, calcDefaultOvertimeHours, distributeHours, batchStatusUpdate, submitEntries,
-  filterStage2CandidatesAsync, filterStage3Candidates, filterMonthFullCandidates,
+  filterStage1Candidates, filterStage2CandidatesAsync, filterStage3Candidates, filterMonthFullCandidates,
   refreshFinalStatus, dateToStr, weekdayName, checkAuth
 } from "./engine.js";
 import { findStep } from "./workflow.js";
@@ -56,11 +56,34 @@ const state = {
 
   // 流转状态
   startingTasks: false,
+  transitioningKind: null,
   _transitionsLoaded: false,
-  _stage1Result: null,
-  _stage2Candidates: null,
-  _stage3Candidates: null,
-  _monthFullCandidates: null,
+  _stage1Candidates: [],
+  _stage2Candidates: [],
+  _stage3Candidates: [],
+  _monthFullCandidates: [],
+  _result_stage1: null,
+  _result_stage2: null,
+  _result_stage3: null,
+  _result_monthFull: null,
+  _selectedTransitions: {
+    stage1: new Set(),
+    stage2: new Set(),
+    stage3: new Set(),
+    monthFull: new Set()
+  },
+  _knownTransitionCandidates: {
+    stage1: new Set(),
+    stage2: new Set(),
+    stage3: new Set(),
+    monthFull: new Set()
+  },
+  _dismissedTransitions: {
+    stage1: new Set(),
+    stage2: new Set(),
+    stage3: new Set(),
+    monthFull: new Set()
+  },
 
   finalStatus: null
 };
@@ -133,7 +156,164 @@ btnRefresh.addEventListener("click", () => loadAll());
 
 btnNext.addEventListener("click", () => goNext());
 
+mainPanel.addEventListener("change", e => {
+  const target = e.target;
+  if (!target) return;
+  const selectAllKind = target.dataset?.transitionSelectAll;
+  if (selectAllKind && state._selectedTransitions[selectAllKind]) {
+    const candidates = getTransitionCandidates(selectAllKind);
+    const selected = state._selectedTransitions[selectAllKind];
+    if (target.checked) {
+      for (const t of candidates) selected.add(t.uuid);
+    } else {
+      selected.clear();
+    }
+    syncTransitionSelectionUI(selectAllKind);
+    return;
+  }
+  const kind = target.dataset?.transitionKind;
+  const uuid = target.dataset?.taskUuid;
+  if (kind && uuid && state._selectedTransitions[kind]) {
+    const selected = state._selectedTransitions[kind];
+    if (target.checked) selected.add(uuid);
+    else selected.delete(uuid);
+    syncTransitionSelectionUI(kind);
+  }
+});
+
 setMonth(state.year, state.month);
+
+// === 状态流转勾选管理 ===
+
+const TRANSITION_KINDS = ["stage1", "stage2", "stage3", "monthFull"];
+const TRANSITION_BUTTON_META = {
+  stage1: { id: "btnExecStage1", prefix: "执行阶段1流转 (开始任务)" },
+  stage2: { id: "btnExecStage2", prefix: "执行阶段2流转 (提交审核)" },
+  stage3: { id: "btnExecStage3", prefix: "执行阶段3流转 (设为已完成)" },
+  monthFull: { id: "btnExecMonthFull", prefix: "执行月满流转" }
+};
+
+function resetTransitionState() {
+  state.startingTasks = false;
+  state.transitioningKind = null;
+  state._transitionsLoaded = false;
+  state._stage1Candidates = [];
+  state._stage2Candidates = [];
+  state._stage3Candidates = [];
+  state._monthFullCandidates = [];
+  state._result_stage1 = null;
+  state._result_stage2 = null;
+  state._result_stage3 = null;
+  state._result_monthFull = null;
+  for (const kind of TRANSITION_KINDS) {
+    state._selectedTransitions[kind] = new Set();
+    state._knownTransitionCandidates[kind] = new Set();
+    state._dismissedTransitions[kind] = new Set();
+  }
+}
+
+function getTransitionCandidates(kind) {
+  if (kind === "stage1") return state._stage1Candidates || [];
+  if (kind === "stage2") return state._stage2Candidates || [];
+  if (kind === "stage3") return state._stage3Candidates || [];
+  if (kind === "monthFull") return state._monthFullCandidates || [];
+  return [];
+}
+
+function setTransitionCandidates(kind, candidates) {
+  const dismissed = state._dismissedTransitions[kind];
+  const filtered = (candidates || []).filter(t => !dismissed.has(t.uuid));
+  if (kind === "stage1") state._stage1Candidates = filtered;
+  else if (kind === "stage2") state._stage2Candidates = filtered;
+  else if (kind === "stage3") state._stage3Candidates = filtered;
+  else if (kind === "monthFull") state._monthFullCandidates = filtered;
+
+  const currentIds = new Set(filtered.map(t => t.uuid));
+  const selected = state._selectedTransitions[kind];
+  const known = state._knownTransitionCandidates[kind];
+
+  for (const id of [...selected]) {
+    if (!currentIds.has(id)) selected.delete(id);
+  }
+  // 新筛选出的候选任务默认全部勾选
+  for (const t of filtered) {
+    if (!known.has(t.uuid)) {
+      known.add(t.uuid);
+      selected.add(t.uuid);
+    }
+  }
+}
+
+function getSelectedTransitionTasks(kind) {
+  const selected = state._selectedTransitions[kind];
+  return getTransitionCandidates(kind).filter(t => selected.has(t.uuid));
+}
+
+function appendTransitionResult(kind, result) {
+  const key = `_result_${kind}`;
+  if (!state[key]) {
+    state[key] = { updated: [], failed: [], skipped: [] };
+  }
+  const resolvedIds = new Set([
+    ...result.updated.map(u => u.task.uuid),
+    ...result.failed.map(f => f.task.uuid),
+    ...result.skipped.map(s => s.task.uuid)
+  ]);
+  state[key].failed = state[key].failed.filter(f => !resolvedIds.has(f.task.uuid));
+  state[key].updated.push(...result.updated);
+  state[key].failed.push(...result.failed);
+  state[key].skipped.push(...result.skipped);
+}
+
+function syncStage1FromTasks() {
+  const todoTasks = (state.tasks || []).filter(t => t._category === "to_do");
+  setTransitionCandidates("stage1", todoTasks);
+}
+
+function syncSelectAllCheckbox(kind) {
+  const candidates = getTransitionCandidates(kind);
+  const selected = state._selectedTransitions[kind];
+  const selCount = candidates.filter(t => selected.has(t.uuid)).length;
+  for (const cb of mainPanel.querySelectorAll(`input[data-transition-select-all="${kind}"]`)) {
+    cb.checked = candidates.length > 0 && selCount === candidates.length;
+    cb.indeterminate = selCount > 0 && selCount < candidates.length;
+  }
+  return { total: candidates.length, selCount };
+}
+
+function syncTransitionSelectionUI(kind) {
+  const selected = state._selectedTransitions[kind];
+  for (const cb of mainPanel.querySelectorAll(`input[data-transition-kind="${kind}"]`)) {
+    const isChecked = selected.has(cb.dataset?.taskUuid);
+    cb.checked = isChecked;
+    const row = cb.closest?.("tr");
+    if (row?.classList) row.classList.toggle("row-unselected", !isChecked);
+  }
+  const { total, selCount } = syncSelectAllCheckbox(kind);
+
+  if (kind === "stage1" && state.step === 1) {
+    const countEl = document.getElementById("stage1BannerCount");
+    if (countEl) countEl.textContent = String(selCount);
+    const btnStart = document.getElementById("btnStartTodoTasks");
+    if (btnStart) {
+      btnStart.disabled = selCount === 0 || !state.taskList?.ok || state.startingTasks;
+      btnStart.textContent = state.startingTasks ? "正在启动…" : `启动已选任务 (${selCount}/${total})`;
+    }
+  }
+
+  const badgeEl = document.getElementById(`badgeCount_${kind}`);
+  if (badgeEl && total > 0) {
+    badgeEl.textContent = `已选 ${selCount} / ${total} 个候选`;
+  }
+  const meta = TRANSITION_BUTTON_META[kind];
+  const btn = meta ? document.getElementById(meta.id) : null;
+  if (btn) {
+    btn.disabled = selCount === 0 || !!state.transitioningKind;
+    btn.textContent = state.transitioningKind === kind
+      ? "正在流转…"
+      : `${meta.prefix} (已选 ${selCount}/${total} 个)`;
+  }
+}
 
 // === 步骤控制 ===
 
@@ -170,13 +350,15 @@ async function startTodoTasks(todoTasks, reRender = true) {
     if (loadId !== activeLoad) return;
     const result = await batchStatusUpdate(state.cfg, state.teamUuid, todoTasks, state.debug);
     if (loadId !== activeLoad) return;
-    if (!state._stage1Result) {
-      state._stage1Result = result;
-    } else {
-      state._stage1Result.updated.push(...result.updated);
-      state._stage1Result.failed.push(...result.failed);
-      state._stage1Result.skipped.push(...result.skipped);
+    appendTransitionResult("stage1", result);
+    for (const s of result.skipped) {
+      state._dismissedTransitions.stage1.add(s.task.uuid);
+      state._selectedTransitions.stage1.delete(s.task.uuid);
     }
+    for (const u of result.updated) {
+      state._selectedTransitions.stage1.delete(u.task.uuid);
+    }
+    syncStage1FromTasks();
     if (result.updated.length > 0) {
       showToast(`成功启动 ${result.updated.length} 个任务为「进行中」`, "success");
     }
@@ -201,13 +383,17 @@ async function startTodoTasks(todoTasks, reRender = true) {
 async function goNext() {
   if (state.step === 1) {
     if (!canPlanHours() || state.startingTasks) return;
-    // 阶段1：未开始任务启动（对齐命令行逻辑：在规划工时前询问是否启动）
-    const todoTasks = (state.tasks || []).filter(t => t._category === "to_do");
-    if (todoTasks.length > 0 && !state.dryRun) {
-      const ok = confirm(`检测到 ${todoTasks.length} 个任务处于「未开始」状态。\n\n是否立即启动为「进行中」？（与命令行逻辑一致，推荐启动）\n- 点击【确定】：调用 API 自动启动任务为进行中\n- 点击【取消】：暂不启动，直接进入工时规划`);
+    // 阶段1：未开始任务启动（仅针对已勾选的未开始任务，默认全选）
+    const todoTasks = getTransitionCandidates("stage1");
+    const selectedTodo = getSelectedTransitionTasks("stage1");
+    if (selectedTodo.length > 0 && !state.dryRun) {
+      const scopeText = selectedTodo.length === todoTasks.length
+        ? `${selectedTodo.length} 个`
+        : `已勾选的 ${selectedTodo.length}/${todoTasks.length} 个`;
+      const ok = confirm(`检测到 ${scopeText}任务处于「未开始」状态。\n\n是否立即启动为「进行中」？（与命令行逻辑一致，推荐启动）\n- 点击【确定】：调用 API 自动启动已选任务为进行中\n- 点击【取消】：暂不启动，直接进入工时规划`);
       if (ok) {
         const loadId = activeLoad;
-        await startTodoTasks(todoTasks, false);
+        await startTodoTasks(selectedTodo, false);
         if (loadId !== activeLoad) return;
       }
     }
@@ -239,15 +425,26 @@ async function goNext() {
       doSubmit();
     }
   } else if (state.step === 5) {
-    const s2 = state._stage2Candidates || [];
-    const s3 = state._stage3Candidates || [];
-    if ((s2.length > 0 || s3.length > 0) && !state.dryRun) {
-      const ok = confirm(`检测到仍有待流转的任务（阶段2: ${s2.length} 个，阶段3: ${s3.length} 个）。\n\n是否立即执行流转？\n- 点击【确定】：自动执行流转后进入最终状态\n- 点击【取消】：暂不流转，直接进入最终状态`);
+    if (state.transitioningKind) return;
+    const s1 = getSelectedTransitionTasks("stage1");
+    const s2 = getSelectedTransitionTasks("stage2");
+    const s3 = getSelectedTransitionTasks("stage3");
+    if ((s1.length > 0 || s2.length > 0 || s3.length > 0) && !state.dryRun) {
+      const parts = [];
+      if (s1.length > 0) parts.push(`阶段1: ${s1.length} 个`);
+      if (s2.length > 0) parts.push(`阶段2: ${s2.length} 个`);
+      if (s3.length > 0) parts.push(`阶段3: ${s3.length} 个`);
+      const ok = confirm(`检测到仍有已勾选的待流转任务（${parts.join("，")}）。\n\n是否立即执行已选任务的流转？\n- 点击【确定】：自动执行已选任务流转后进入最终状态\n- 点击【取消】：暂不流转，直接进入最终状态`);
       if (ok) {
         btnNext.disabled = true;
         try {
-          if (s2.length > 0) await execTransitionBatch("stage2", false);
-          if (s3.length > 0) await execTransitionBatch("stage3", false);
+          const loadId = activeLoad;
+          if (s1.length > 0) await execTransitionBatch("stage1", false, s1, false);
+          if (loadId !== activeLoad) return;
+          if (s2.length > 0) await execTransitionBatch("stage2", false, s2, false);
+          if (loadId !== activeLoad) return;
+          if (s3.length > 0) await execTransitionBatch("stage3", false, s3, false);
+          if (loadId !== activeLoad) return;
         } finally {
           btnNext.disabled = false;
         }
@@ -374,12 +571,7 @@ async function loadAll() {
   state.overtimeEntries = [];
   state.submitResult = null;
   state.isSubmitting = false;
-  state.startingTasks = false;
-  state._transitionsLoaded = false;
-  state._stage1Result = null;
-  state._stage2Candidates = null;
-  state._stage3Candidates = null;
-  state._monthFullCandidates = null;
+  resetTransitionState();
   state.finalStatus = null;
 
   setStep(1);
@@ -387,6 +579,7 @@ async function loadAll() {
   function display(key, result) {
     if (loadId !== activeLoad || state.step !== 1) return;
     state[key] = result;
+    if (key === "taskList") syncStage1FromTasks();
     render();
   }
 
@@ -592,39 +785,26 @@ async function doSubmit() {
 
 // === 步骤5：状态流转 ===
 
-async function doTransitions() {
-  // 阶段1：未开始 → 进行中（若前面步骤未启动则在此兜底执行）
-  const todoTasks = state.tasks.filter(t => t._category === "to_do");
-  if (todoTasks.length > 0 && !state.dryRun) {
-    const s1 = await batchStatusUpdate(state.cfg, state.teamUuid, todoTasks, state.debug);
-    if (!state._stage1Result) {
-      state._stage1Result = s1;
-    } else {
-      state._stage1Result.updated.push(...s1.updated);
-      state._stage1Result.failed.push(...s1.failed);
-      state._stage1Result.skipped.push(...s1.skipped);
-    }
-  }
+async function refreshTransitionCandidates() {
+  // 阶段1：未开始 → 进行中（仅纳入候选由用户勾选，不再自动强行流转）
+  const stage1Candidates = filterStage1Candidates(state.cfg, state.tasks);
+  setTransitionCandidates("stage1", stage1Candidates);
 
-  // 阶段2：进行中 → 提交审核（候选）
-  const submittedByTask = {};
-  if (state.submitResult) {
-    for (const r of state.submitResult.ok) {
-      const tuuid = r.entry.task_uuid;
-      submittedByTask[tuuid] = (submittedByTask[tuuid] || 0) + r.entry.hours;
-    }
-  }
-  const stage2Candidates = await filterStage2CandidatesAsync(state.cfg, state.tasks, state.year, state.month, submittedByTask);
-  state._stage2Candidates = stage2Candidates;
-  // 用户在 UI 中点击确认后再执行（见 render step5 的按钮）
+  // 阶段2：进行中 → 提交审核（doSubmit 已更新 t._actual，不再重复累加）
+  const stage2Candidates = await filterStage2CandidatesAsync(state.cfg, state.tasks, state.year, state.month, {});
+  setTransitionCandidates("stage2", stage2Candidates);
 
   // 阶段3：完成审核中 → 已完成（候选）
   const stage3Candidates = filterStage3Candidates(state.cfg, state.tasks, state.year, state.month);
-  state._stage3Candidates = stage3Candidates;
+  setTransitionCandidates("stage3", stage3Candidates);
 
   // 阶段2b：月度已满，当月结束 → 提交审核（候选）
   const monthFullCandidates = filterMonthFullCandidates(state.cfg, state.tasks, state.year, state.month);
-  state._monthFullCandidates = monthFullCandidates;
+  setTransitionCandidates("monthFull", monthFullCandidates);
+}
+
+async function doTransitions() {
+  await refreshTransitionCandidates();
 }
 
 // === 渲染 ===
@@ -675,7 +855,7 @@ function updateNextBtn() {
     }
   } else if (state.step === 5) {
     nextLabel = t("dashboardNextBtn", "下一步");
-    nextDisabled = !state._transitionsLoaded;
+    nextDisabled = !state._transitionsLoaded || !!state.transitioningKind;
   } else if (state.step === 6) {
     nextLabel = t("dashboardRestart", "重新开始");
   }
@@ -718,24 +898,31 @@ function renderStep1() {
   } else if (state.taskList.ok === false) {
     html.push(`<div class="empty-state">任务查询失败：${escapeHtml(state.taskList.reason)}</div>`);
   } else if (state.tasks.length > 0) {
-    const todoTasks = state.tasks.filter(t => t._category === "to_do");
-    if (todoTasks.length > 0) {
+    const todoTasks = getTransitionCandidates("stage1");
+    const todoSet = new Set(todoTasks.map(t => t.uuid));
+    const selectedTodo = getSelectedTransitionTasks("stage1");
+    const hasTodo = todoTasks.length > 0;
+    if (hasTodo) {
       html.push(`<div class="section-desc warn" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px">
-        <div><strong>⚠️ 待启动任务</strong>：检测到 <b>${todoTasks.length}</b> 个任务处于「未开始」状态。建议在规划工时前先启动为「进行中」。</div>
-        <button class="btn-primary btn-sm" id="btnStartTodoTasks" ${state.taskList.ok && !state.startingTasks ? "" : "disabled"} style="white-space:nowrap;margin-left:14px;cursor:pointer">${state.startingTasks ? "正在启动…" : "一键启动任务 (未开始 → 进行中)"}</button>
+        <div><strong>⚠️ 待启动任务</strong>：检测到 <b>${todoTasks.length}</b> 个任务处于「未开始」状态（已选 <b id="stage1BannerCount">${selectedTodo.length}</b> 个）。可在下方勾选要启动的任务。</div>
+        <button class="btn-primary btn-sm" id="btnStartTodoTasks" ${selectedTodo.length > 0 && state.taskList.ok && !state.startingTasks ? "" : "disabled"} style="white-space:nowrap;margin-left:14px;cursor:pointer">${state.startingTasks ? "正在启动…" : `启动已选任务 (${selectedTodo.length}/${todoTasks.length})`}</button>
       </div>`);
     }
 
     html.push(`<div class="section-title">活跃任务 <span class="badge">${state.tasks.length} 个</span></div>`);
     html.push(`<div class="card"><table class="table task-table">`);
     html.push(`<thead><tr>
+      ${hasTodo ? `<th class="col-check"><input type="checkbox" class="transition-checkbox" data-transition-select-all="stage1" ${selectedTodo.length === todoTasks.length ? "checked" : ""} aria-label="全选未开始任务" title="全选/取消全选未开始任务" /></th>` : ""}
       <th class="col-proj">项目</th><th>任务</th><th class="col-status">状态</th>
       <th class="col-remain">剩余预计</th><th class="col-filed">本月已填</th>
     </tr></thead><tbody>`);
     for (const t of state.tasks) {
       const filed = state.filled?.byTask?.[t.uuid];
       const filedText = filed > 0 ? `${filed.toFixed(1)}h` : (state.filled ? "—" : "…");
-      html.push(`<tr>
+      const isTodoCandidate = todoSet.has(t.uuid);
+      const isChecked = isTodoCandidate && state._selectedTransitions.stage1.has(t.uuid);
+      html.push(`<tr${isTodoCandidate && !isChecked ? ' class="row-unselected"' : ""}>
+        ${hasTodo ? `<td class="col-check">${isTodoCandidate ? `<input type="checkbox" class="transition-checkbox" data-transition-kind="stage1" data-task-uuid="${escapeHtml(t.uuid)}" ${isChecked ? "checked" : ""} aria-label="选择启动 ${escapeHtml(t.summary || "")}" />` : ""}</td>` : ""}
         <td>${escapeHtml(t._proj || "")}</td>
         <td>${escapeHtml(t.summary || "")}</td>
         <td><span class="status-badge ${t._category}">${escapeHtml(t._status_name || "")}</span></td>
@@ -749,13 +936,13 @@ function renderStep1() {
   }
 
   mainPanel.innerHTML = html.join("");
+  syncSelectAllCheckbox("stage1");
 
   document.getElementById("btnRetryAttendance")?.addEventListener("click", () => loadAttendance(true));
   const btnStart = document.getElementById("btnStartTodoTasks");
   if (btnStart) {
     btnStart.addEventListener("click", () => {
-      const todo = state.tasks.filter(t => t._category === "to_do");
-      startTodoTasks(todo, true);
+      startTodoTasks(getSelectedTransitionTasks("stage1"), true);
     });
   }
 }
@@ -773,11 +960,16 @@ function renderStep2() {
 
   const html = [];
 
-  const todoTasks = state.tasks.filter(t => t._category === "to_do");
+  const todoTasks = getTransitionCandidates("stage1");
+  const selectedTodo = getSelectedTransitionTasks("stage1");
   if (todoTasks.length > 0) {
     html.push(`<div class="section-desc warn" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px">
-      <div><strong>⚠️ 待启动任务</strong>：仍有 <b>${todoTasks.length}</b> 个任务处于「未开始」状态。建议先将其启动为「进行中」后再记工时。</div>
-      <button class="btn-secondary btn-sm" id="btnStartTodoStep2" style="white-space:nowrap;margin-left:14px;cursor:pointer">一键启动为进行中</button>
+      <div><strong>⚠️ 待启动任务</strong>：仍有 <b>${todoTasks.length}</b> 个任务处于「未开始」状态${
+        selectedTodo.length > 0
+          ? `（已选 <b>${selectedTodo.length}</b> 个）。建议先启动为「进行中」后再记工时。`
+          : `（当前未勾选，可在步骤 5「状态流转」中按需勾选启动）。`
+      }</div>
+      ${selectedTodo.length > 0 ? `<button class="btn-secondary btn-sm" id="btnStartTodoStep2" style="white-space:nowrap;margin-left:14px;cursor:pointer">启动已选任务 (${selectedTodo.length}/${todoTasks.length})</button>` : ""}
     </div>`);
   }
 
@@ -945,9 +1137,8 @@ function setupStep2Listeners() {
   const btnStartS2 = document.getElementById("btnStartTodoStep2");
   if (btnStartS2) {
     btnStartS2.addEventListener("click", async () => {
-      const todo = state.tasks.filter(t => t._category === "to_do");
       collectTaskHours();
-      await startTodoTasks(todo, true);
+      await startTodoTasks(getSelectedTransitionTasks("stage1"), true);
     });
   }
 }
@@ -1110,66 +1301,66 @@ async function renderStep5() {
 
   const html = [];
 
-  // 阶段1结果
-  if (state._stage1Result) {
-    const r = state._stage1Result;
-    html.push(`<div class="section-title">阶段1：未开始 → 进行中 <span class="badge">更新 ${r.updated.length} / 失败 ${r.failed.length} / 跳过 ${r.skipped.length}</span></div>`);
-    if (r.updated.length > 0 || r.failed.length > 0) {
-      html.push(`<div class="card transition-candidates"><table class="table"><tbody>`);
-      for (const u of r.updated) html.push(`<tr><td><span class="tag tag-success">✓</span></td><td>${escapeHtml(u.task._display || u.task.summary)}</td><td>→ ${escapeHtml(u.toStatus)}</td></tr>`);
-      for (const f of r.failed) html.push(`<tr><td><span class="tag tag-danger">✗</span></td><td>${escapeHtml(f.task._display || f.task.summary)}</td><td>${escapeHtml(f.reason)}</td></tr>`);
-      html.push(`</tbody></table></div>`);
-    }
+  // 阶段1：未开始 → 进行中（有候选或已有执行结果时展示）
+  const stage1 = getTransitionCandidates("stage1");
+  if (stage1.length > 0 || state._result_stage1) {
+    html.push(renderTransitionSection("stage1", "阶段1：未开始 → 进行中", "btn-primary"));
   }
 
   // 阶段2：进行中 → 提交审核
-  const stage2 = state._stage2Candidates || [];
-  const s2Badge = stage2.length > 0 ? `${stage2.length} 个候选` : (state._result_stage2 ? `已完成 ${state._result_stage2.updated.length} 个` : "0 个候选");
-  html.push(`<div class="section-title">阶段2：进行中 → 提交审核 <span class="badge">${s2Badge}</span></div>`);
-  if (stage2.length > 0) {
-    html.push(renderTransitionTable(stage2, "stage2"));
-    html.push(`<button class="btn-primary btn-sm" id="btnExecStage2" style="margin-top:8px">执行阶段2流转 (提交审核)</button>`);
-  } else if (state._result_stage2) {
-    html.push(renderTransitionResult(state._result_stage2));
-  } else {
-    html.push(`<div class="empty-state">无可流转任务</div>`);
-  }
+  html.push(renderTransitionSection("stage2", "阶段2：进行中 → 提交审核", "btn-primary"));
 
   // 阶段3：完成审核中 → 已完成
-  const stage3 = state._stage3Candidates || [];
-  const s3Badge = stage3.length > 0 ? `${stage3.length} 个候选` : (state._result_stage3 ? `已完成 ${state._result_stage3.updated.length} 个` : "0 个候选");
-  html.push(`<div class="section-title">阶段3：完成审核中 → 已完成 <span class="badge">${s3Badge}</span></div>`);
-  if (stage3.length > 0) {
-    html.push(renderTransitionTable(stage3, "stage3"));
-    html.push(`<button class="btn-primary btn-sm" id="btnExecStage3" style="margin-top:8px">执行阶段3流转 (设为已完成)</button>`);
-  } else if (state._result_stage3) {
-    html.push(renderTransitionResult(state._result_stage3));
-  } else {
-    html.push(`<div class="empty-state">无可流转任务</div>`);
-  }
+  html.push(renderTransitionSection("stage3", "阶段3：完成审核中 → 已完成", "btn-primary"));
 
   // 阶段2b：月度已满
-  const monthFull = state._monthFullCandidates || [];
-  const mfBadge = monthFull.length > 0 ? `${monthFull.length} 个候选` : (state._result_monthFull ? `已完成 ${state._result_monthFull.updated.length} 个` : "0 个候选");
-  html.push(`<div class="section-title">阶段2b：月度已满，当月结束 → 提交审核 <span class="badge">${mfBadge}</span></div>`);
-  if (monthFull.length > 0) {
-    html.push(renderTransitionTable(monthFull, "monthFull"));
-    html.push(`<button class="btn-secondary btn-sm" id="btnExecMonthFull" style="margin-top:8px">执行月满流转</button>`);
-  } else if (state._result_monthFull) {
-    html.push(renderTransitionResult(state._result_monthFull));
-  } else {
-    html.push(`<div class="empty-state">无可流转任务</div>`);
-  }
+  html.push(renderTransitionSection("monthFull", "阶段2b：月度已满，当月结束 → 提交审核", "btn-secondary"));
 
   mainPanel.innerHTML = html.join("");
 
-  // 绑定按钮
-  const btnS2 = document.getElementById("btnExecStage2");
-  if (btnS2) btnS2.addEventListener("click", () => execTransitionBatch("stage2"));
-  const btnS3 = document.getElementById("btnExecStage3");
-  if (btnS3) btnS3.addEventListener("click", () => execTransitionBatch("stage3"));
-  const btnMF = document.getElementById("btnExecMonthFull");
-  if (btnMF) btnMF.addEventListener("click", () => execTransitionBatch("monthFull"));
+  // 同步全选框的 indeterminate 状态并绑定执行按钮
+  for (const kind of TRANSITION_KINDS) {
+    syncSelectAllCheckbox(kind);
+    const meta = TRANSITION_BUTTON_META[kind];
+    const btn = document.getElementById(meta.id);
+    if (btn) btn.addEventListener("click", () => execTransitionBatch(kind));
+  }
+}
+
+function renderTransitionSection(kind, title, btnClass) {
+  const candidates = getTransitionCandidates(kind);
+  const selected = getSelectedTransitionTasks(kind);
+  const result = state[`_result_${kind}`];
+  const meta = TRANSITION_BUTTON_META[kind];
+
+  let badgeText = "0 个候选";
+  if (candidates.length > 0) {
+    badgeText = `已选 ${selected.length} / ${candidates.length} 个候选`;
+  } else if (result) {
+    badgeText = `更新 ${result.updated.length} / 失败 ${result.failed.length}${result.skipped.length ? ` / 跳过 ${result.skipped.length}` : ""}`;
+  }
+
+  const html = [];
+  html.push(`<div class="section-title">${title} <span class="badge" id="badgeCount_${kind}">${badgeText}</span></div>`);
+  if (candidates.length > 0) {
+    html.push(renderTransitionTable(candidates, kind));
+    const isBusy = !!state.transitioningKind;
+    const isRunning = state.transitioningKind === kind;
+    const btnLabel = isRunning
+      ? "正在流转…"
+      : `${meta.prefix} (已选 ${selected.length}/${candidates.length} 个)`;
+    html.push(`<div class="transition-actions">
+      <button class="${btnClass} btn-sm" id="${meta.id}" ${selected.length === 0 || isBusy ? "disabled" : ""}>${btnLabel}</button>
+      <span class="transition-select-hint">默认全选候选任务，可取消勾选不需要流转的任务</span>
+    </div>`);
+  }
+  if (result) {
+    html.push(renderTransitionResult(result));
+  }
+  if (candidates.length === 0 && !result) {
+    html.push(`<div class="empty-state">${t("dashboardNoTransitionCandidates", "无可流转任务")}</div>`);
+  }
+  return html.join("");
 }
 
 function renderTransitionResult(result) {
@@ -1202,7 +1393,10 @@ function renderTransitionResult(result) {
 }
 
 function renderTransitionTable(tasks, kind) {
+  const selected = state._selectedTransitions[kind];
+  const allSelected = tasks.length > 0 && tasks.every(t => selected.has(t.uuid));
   const html = [`<div class="card transition-candidates"><table class="table"><thead><tr>
+    <th class="col-check"><input type="checkbox" class="transition-checkbox" data-transition-select-all="${kind}" ${allSelected ? "checked" : ""} aria-label="全选/取消全选" title="全选/取消全选" /></th>
     <th>项目</th><th>任务</th><th>状态</th><th>类型</th>
     <th style="width:90px">计划开始</th><th style="width:90px">计划结束</th>
     <th style="width:100px;text-align:right">已填/预估</th><th>流转到</th>
@@ -1210,7 +1404,9 @@ function renderTransitionTable(tasks, kind) {
   for (const t of tasks) {
     const step = findStep(state.cfg, t);
     const hours = t._estimated > 0 ? `${t._actual.toFixed(0)}h/${t._estimated.toFixed(0)}h` : `${t._actual.toFixed(0)}h/-`;
-    html.push(`<tr>
+    const isChecked = selected.has(t.uuid);
+    html.push(`<tr${isChecked ? "" : ' class="row-unselected"'}>
+      <td class="col-check"><input type="checkbox" class="transition-checkbox" data-transition-kind="${kind}" data-task-uuid="${escapeHtml(t.uuid)}" ${isChecked ? "checked" : ""} aria-label="选择任务 ${escapeHtml(t.summary || "")}" /></td>
       <td>${escapeHtml(t._proj || "")}</td>
       <td>${escapeHtml(t.summary || "")}</td>
       <td><span class="status-badge ${t._category}">${escapeHtml(t._status_name || "")}</span></td>
@@ -1225,29 +1421,49 @@ function renderTransitionTable(tasks, kind) {
   return html.join("");
 }
 
-async function execTransitionBatch(kind, promptUser = true) {
-  let candidates;
-  if (kind === "stage2") candidates = state._stage2Candidates;
-  else if (kind === "stage3") candidates = state._stage3Candidates;
-  else if (kind === "monthFull") candidates = state._monthFullCandidates;
-  if (!candidates || !candidates.length) return;
+async function execTransitionBatch(kind, promptUser = true, explicitTasks = null, reRender = true) {
+  if (state.transitioningKind) return;
+  if (state.dryRun) {
+    showToast(t("dashboardPreviewMode", "预览模式：不会真实提交"), "info");
+    return;
+  }
+  const targets = explicitTasks || getSelectedTransitionTasks(kind);
+  if (!targets.length) {
+    showToast(t("dashboardNoTaskSelected", "请先勾选至少一个任务"), "warning");
+    return;
+  }
 
-  if (promptUser && !confirm(`${t("dashboardExecTransition", "确认执行")} ${candidates.length} ${t("dashboardTasksTransition", "个任务的状态流转？")}`)) return;
+  if (promptUser && !confirm(`${t("dashboardExecTransition", "确认执行")} ${targets.length} ${t("dashboardTasksTransition", "个任务的状态流转？")}`)) return;
 
+  const loadId = activeLoad;
+  state.transitioningKind = kind;
+  updateNextBtn();
+  for (const k of TRANSITION_KINDS) syncTransitionSelectionUI(k);
   showToast(t("dashboardTransitionRunning", "正在执行流转..."), "info");
-  const result = await batchStatusUpdate(state.cfg, state.teamUuid, candidates, state.debug);
-  const skipText = result.skipped.length > 0 ? `，跳过 ${result.skipped.length}` : "";
-  showToast(`${t("dashboardTransitionDone", "流转完成：成功")} ${result.updated.length}，${t("dashboardSubmitFail", "失败")} ${result.failed.length}${skipText}`,
-            result.failed.length > 0 ? "warning" : "success");
+  try {
+    const result = await batchStatusUpdate(state.cfg, state.teamUuid, targets, state.debug);
+    if (loadId !== activeLoad) return;
+    const skipText = result.skipped.length > 0 ? `，跳过 ${result.skipped.length}` : "";
+    showToast(`${t("dashboardTransitionDone", "流转完成：成功")} ${result.updated.length}，${t("dashboardSubmitFail", "失败")} ${result.failed.length}${skipText}`,
+              result.failed.length > 0 ? "warning" : "success");
 
-  // 从候选列表中移除已处理的
-  if (kind === "stage2") state._stage2Candidates = [];
-  else if (kind === "stage3") state._stage3Candidates = [];
-  else if (kind === "monthFull") state._monthFullCandidates = [];
+    for (const s of result.skipped) {
+      state._dismissedTransitions[kind].add(s.task.uuid);
+      state._selectedTransitions[kind].delete(s.task.uuid);
+    }
+    for (const u of result.updated) {
+      state._selectedTransitions[kind].delete(u.task.uuid);
+    }
 
-  // 保存结果用于展示
-  state[`_result_${kind}`] = result;
-  renderStep5();
+    appendTransitionResult(kind, result);
+    await refreshTransitionCandidates();
+  } finally {
+    if (loadId === activeLoad) {
+      state.transitioningKind = null;
+      updateNextBtn();
+      if (reRender && state.step === 5) renderStep5();
+    }
+  }
 }
 
 function renderStep6() {

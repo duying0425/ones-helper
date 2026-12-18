@@ -349,6 +349,10 @@
     "message": "Done: success",
     "description": "Transition done prefix"
   },
+  "dashboardNoTaskSelected": {
+    "message": "Please select at least one task",
+    "description": "Toast when no transition task is selected"
+  },
   "dashboardAllDone": {
     "message": "All steps completed",
     "description": "All done"

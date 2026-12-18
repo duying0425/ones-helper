@@ -363,4 +363,141 @@ try {
   globalThis.fetch = requestMock;
   AbortSignal.timeout = originalTimeout;
 }
+
+// Per-task selection in Step 1 and Step 5: defaults to all candidates, respects unchecking,
+// does not auto-start skipped to_do tasks in Step 5, and refreshes downstream Stage 3 candidates.
+{
+  const todayStr = `${fullYear}-${String(fullMonth).padStart(2, "0")}-${String(new Date().getDate()).padStart(2, "0")}`;
+  const origWorkflow = storage.config.workflow;
+  storage.config.workflow = {
+    "工作任务": [
+      { status: "未开始", button: "开始任务" },
+      { status: "进行中", button: "完成审核中", comment: "done" },
+      { status: "完成审核中", button: "已完成", comment: "done" },
+      { status: "已完成" }
+    ]
+  };
+  beisenCookies = [];
+  let confirmCalls = [];
+  globalThis.confirm = msg => { confirmCalls.push(msg); return true; };
+
+  const transitLog = [];
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (url.endsWith("/transitions")) {
+      return {
+        status: 200,
+        text: async () => JSON.stringify([
+          { name: "开始任务", uuid: "tr-start" },
+          { name: "完成审核中", uuid: "tr-review" },
+          { name: "已完成", uuid: "tr-done" }
+        ])
+      };
+    }
+    if (url.endsWith("/new_transit")) {
+      const m = url.match(/\/task\/([^/]+)\/new_transit$/);
+      transitLog.push({ taskUuid: m?.[1], transitionUuid: JSON.parse(options.body).transition_uuid });
+      return { status: 204, text: async () => "" };
+    }
+    return baseFetch(url, options);
+  };
+
+  try {
+    elements.get("btnRefresh").click();
+    await flush();
+    requests.tasks.at(-1).reply({
+      data: [
+        { item: { uuid: "todo-1", field001: "Todo One", field005: { category: "to_do", name: "未开始" }, field028: todayStr, field019: 0, field020: 800000 } },
+        { item: { uuid: "todo-2", field001: "Todo Two", field005: { category: "to_do", name: "未开始" }, field028: todayStr, field019: 0, field020: 800000 } },
+        { item: { uuid: "work-1", field001: "Work One", field005: { category: "in_progress", name: "进行中" }, field028: todayStr, field019: 800000, field020: 0 } },
+        { item: { uuid: "work-2", field001: "Work Two", field005: { category: "in_progress", name: "进行中" }, field028: todayStr, field019: 800000, field020: 0 } }
+      ]
+    });
+    requests.filled.at(-1).reply({ data: { manhours: [] } });
+    await flush();
+
+    // Step 1 defaults to all to_do tasks checked
+    assert.match(panel.innerHTML, /启动已选任务 \(2\/2\)/);
+    assert.match(panel.innerHTML, /data-transition-kind="stage1" data-task-uuid="todo-1" checked/);
+    assert.match(panel.innerHTML, /data-transition-kind="stage1" data-task-uuid="todo-2" checked/);
+
+    // Uncheck todo-2 before clicking Next
+    panel.change({ target: { dataset: { transitionKind: "stage1", taskUuid: "todo-2" }, checked: false } });
+    const step1Next = next.click();
+    requests.types.at(-1).reply({
+      data: {
+        tasks: [
+          { uuid: "todo-1", alternativeIssueType: { name: "工作任务" } },
+          { uuid: "todo-2", alternativeIssueType: { name: "工作任务" } },
+          { uuid: "work-1", alternativeIssueType: { name: "工作任务" } },
+          { uuid: "work-2", alternativeIssueType: { name: "工作任务" } }
+        ]
+      }
+    });
+    await step1Next;
+    // Only todo-1 should have transitioned in Step 1
+    assert.deepEqual(transitLog, [{ taskUuid: "todo-1", transitionUuid: "tr-start" }]);
+
+    // Proceed Step 2 -> Step 3 -> Step 4 -> Step 5 (with 0 planned hours)
+    const btnExecStage2 = { addEventListener(event, listener) { this[event] = listener; } };
+    const btnExecStage3 = { addEventListener(event, listener) { this[event] = listener; } };
+    elements.set("btnExecStage2", btnExecStage2);
+    elements.set("btnExecStage3", btnExecStage3);
+    await next.click(); // Step 3
+    await next.click(); // Step 4
+    await next.click(); // Step 5
+    await flush();
+
+    // Entering Step 5 must NOT auto-start todo-2; todo-2 stays unchecked in Stage 1 candidates
+    assert.equal(transitLog.length, 1);
+    assert.match(panel.innerHTML, /阶段1：未开始 → 进行中/);
+    assert.match(panel.innerHTML, /data-transition-kind="stage1" data-task-uuid="todo-2" /);
+    assert.doesNotMatch(panel.innerHTML, /data-transition-kind="stage1" data-task-uuid="todo-2" checked/);
+
+    // Stage 2 defaults to both work-1 and work-2 checked
+    assert.match(panel.innerHTML, /已选 2 \/ 2 个候选/);
+    assert.match(panel.innerHTML, /data-transition-kind="stage2" data-task-uuid="work-1" checked/);
+    assert.match(panel.innerHTML, /data-transition-kind="stage2" data-task-uuid="work-2" checked/);
+
+    // Uncheck work-2 and execute Stage 2 via its button
+    panel.change({ target: { dataset: { transitionKind: "stage2", taskUuid: "work-2" }, checked: false } });
+    await btnExecStage2.click();
+    await flush();
+
+    // Only work-1 transitioned to 完成审核中; work-2 stays unchecked in Stage 2; work-1 now appears checked in Stage 3
+    assert.deepEqual(transitLog, [
+      { taskUuid: "todo-1", transitionUuid: "tr-start" },
+      { taskUuid: "work-1", transitionUuid: "tr-review" }
+    ]);
+    assert.doesNotMatch(panel.innerHTML, /data-transition-kind="stage2" data-task-uuid="work-1"/);
+    assert.match(panel.innerHTML, /data-transition-kind="stage2" data-task-uuid="work-2" /);
+    assert.doesNotMatch(panel.innerHTML, /data-transition-kind="stage2" data-task-uuid="work-2" checked/);
+    assert.match(panel.innerHTML, /状态已变更为：<b>完成审核中<\/b>/);
+    assert.match(panel.innerHTML, /data-transition-kind="stage3" data-task-uuid="work-1" checked/);
+
+    // Uncheck all in Stage 3 via select-all: clicking Stage 3 button does nothing
+    panel.change({ target: { dataset: { transitionSelectAll: "stage3" }, checked: false } });
+    await btnExecStage3.click();
+    assert.equal(transitLog.length, 2);
+
+    // Re-check all in Stage 3 via select-all, then click Next:
+    // only checked Stage 3 task (work-1) runs; unchecked todo-2 / work-2 and monthFull todo-1 do NOT run.
+    panel.change({ target: { dataset: { transitionSelectAll: "stage3" }, checked: true } });
+    confirmCalls = [];
+    await next.click();
+    assert.equal(confirmCalls.length, 1);
+    assert.match(confirmCalls[0], /阶段3: 1 个/);
+    assert.deepEqual(transitLog, [
+      { taskUuid: "todo-1", transitionUuid: "tr-start" },
+      { taskUuid: "work-1", transitionUuid: "tr-review" },
+      { taskUuid: "work-1", transitionUuid: "tr-done" }
+    ]);
+    assert.equal(next.textContent, "重新开始");
+    elements.delete("btnExecStage2");
+    elements.delete("btnExecStage3");
+  } finally {
+    storage.config.workflow = origWorkflow;
+    globalThis.fetch = baseFetch;
+  }
+}
 console.log("Dashboard loading regressions passed.");

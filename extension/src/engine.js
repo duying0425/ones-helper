@@ -411,6 +411,11 @@ export async function submitEntries(cfg, teamUuid, entries, debug = false) {
   return { ok: okList, fail: failList };
 }
 
+// 步骤9a：阶段1 候选筛选（未开始 → 进行中）
+export function filterStage1Candidates(cfg, tasks) {
+  return tasks.filter(t => t._category === "to_do" && findStep(cfg, t) !== null);
+}
+
 // 步骤9：阶段2 候选筛选（进行中 → 提交审核）
 // tasks: 全部任务；submittedByTask: {uuid: hours} 本次提交的工时
 // 注：findStep 需要 cfg（读 workflow 配置），因此提供 async 版本由调用方传入 cfg
